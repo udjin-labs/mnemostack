@@ -34,6 +34,8 @@ def recall_flow(
     include_invalidated: bool = False,
     as_of: str | None = None,
     tenant: str | None = None,
+    vector_limit: int | None = None,
+    bm25_limit: int | None = None,
 ) -> list[RecallResult]:
     """Run hybrid recall plus the canonical post-processing chain.
 
@@ -44,8 +46,11 @@ def recall_flow(
     after the cut. Without a pipeline this degrades to plain recall.
 
     `limit` is an output upper bound, not a guaranteed result count.
-    Retriever candidate budgets remain independent (vector/BM25 default
-    to 20 each); increasing the output limit does not itself widen them.
+    In retriever mode, `vector_limit` sizes every arm, including the MCA
+    prefilter. In legacy mode, `vector_limit` and `bm25_limit` size their
+    respective arms. Arm limits default to 20 and are independent of the
+    output limit. Explicit arm limits must be at least 1 and can widen the
+    fused pool before pipeline/reranking.
 
     `reranker=None` means "no reranking requested" and leaves the trace
     untouched. A caller that *wanted* a reranker but could not build one
@@ -59,6 +64,11 @@ def recall_flow(
     facts are dropped from the candidate pool (before the pipeline) so
     they never influence ranking — see `Recaller.recall`.
     """
+    if vector_limit is not None and vector_limit < 1:
+        raise ValueError("vector_limit must be >= 1")
+    if bm25_limit is not None and bm25_limit < 1:
+        raise ValueError("bm25_limit must be >= 1")
+
     # Resolve the recaller's construction-time tenant HERE, not only inside
     # Recaller.recall: the pipeline stages (graph resurrection, IoR/Q-table
     # state) and the post-pipeline isolation backstop below all read this
@@ -77,6 +87,13 @@ def recall_flow(
     trace = start_deadline(_innermost_recaller(recaller), trace)
 
     raw_limit = max(limit * 3, 30) if pipeline is not None else limit
+    arm_limits: dict[str, Any] = {}
+    if vector_limit is not None:
+        arm_limits["vector_limit"] = vector_limit
+    if bm25_limit is not None:
+        arm_limits["bm25_limit"] = bm25_limit
+    if pipeline is not None or reranker is not None:
+        raw_limit = max(raw_limit, vector_limit or 0, bm25_limit or 0)
     recalled = recaller.recall(
         query,
         limit=raw_limit,
@@ -85,6 +102,7 @@ def recall_flow(
         include_invalidated=include_invalidated,
         as_of=as_of,
         tenant=tenant,
+        **arm_limits,
     )
     results = recalled
     if pipeline is not None:
@@ -213,6 +231,8 @@ async def recall_flow_async(
     include_invalidated: bool = False,
     as_of: str | None = None,
     tenant: str | None = None,
+    vector_limit: int | None = None,
+    bm25_limit: int | None = None,
 ) -> list[RecallResult]:
     """Async wrapper around `recall_flow`.
 
@@ -238,4 +258,6 @@ async def recall_flow_async(
         include_invalidated=include_invalidated,
         as_of=as_of,
         tenant=tenant,
+        vector_limit=vector_limit,
+        bm25_limit=bm25_limit,
     )

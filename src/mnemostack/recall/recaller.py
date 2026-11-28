@@ -1296,14 +1296,17 @@ class Recaller:
         include_invalidated: bool = False,
         as_of: str | None = None,
         tenant: str | None = None,
+        vector_limit: int | None = None,
     ) -> list[RecallResult]:
         """Search Qdrant for multiple vectors and RRF-merge the ranked hits.
 
         Validity filtering happens **per vector, before fusion**: each vector's
-        list is over-fetched, filtered, and trimmed back to `limit` so a stale
-        hit that recurs across expanded vectors can't be RRF-boosted into the
-        merged result ahead of a valid single-vector hit.
+        list is over-fetched, filtered, and trimmed back to `vector_limit`
+        (defaults to `limit`) so a stale hit that recurs across expanded
+        vectors can't be RRF-boosted ahead of a valid single-vector hit.
         """
+        if vector_limit is not None and vector_limit < 1:
+            raise ValueError("vector_limit must be >= 1")
         if not self.vector or not any(vectors):
             # Nothing to search: no guard, no probes, no space check.
             return []
@@ -1323,7 +1326,8 @@ class Recaller:
         # space-guarded like every other path that queries the collection.
         self._ensure_space_compat(tenant=tenant)
 
-        fetch = _fetch_limit(limit, include_invalidated, as_of)
+        depth = limit if vector_limit is None else vector_limit
+        fetch = _fetch_limit(depth, include_invalidated, as_of)
         tkw: dict[str, Any] = {"tenant": tenant} if tenant is not None else {}
         ranked_lists: list[list[tuple[Any, float]]] = []
         # Keyed — and RANKED — by the identity rule, not by the raw id.
@@ -1350,7 +1354,7 @@ class Recaller:
                 h
                 for h in hits
                 if keep_payload(h.payload, include_invalidated=include_invalidated, as_of=as_of)
-            ][:limit]
+            ][:depth]
             ranked: list[tuple[Any, float]] = []
             for hit in hits:
                 id_to_hit.setdefault(memory_key(hit.id), hit)

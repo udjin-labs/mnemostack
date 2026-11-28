@@ -2273,6 +2273,11 @@ def _recall_for_cli(
     token_budget = _effective_token_budget(args)
     include_invalidated = bool(getattr(args, "include_invalidated", False))
     as_of = getattr(args, "as_of", None)
+    arm_depth = getattr(args, "_arm_depth", None)
+    arm_limits = (
+        {"vector_limit": arm_depth, "bm25_limit": arm_depth}
+        if arm_depth is not None else {}
+    )
     if getattr(args, "raw", False):
         return recaller.recall(
             query,
@@ -2281,6 +2286,7 @@ def _recall_for_cli(
             token_budget=token_budget,
             include_invalidated=include_invalidated,
             as_of=as_of,
+            **arm_limits,
             **({"trace": trace} if trace is not None else {}),
         )
     _text_key, _ts_key, _ts_fmt = _payload_schema()
@@ -2325,6 +2331,7 @@ def _recall_for_cli(
         include_invalidated=include_invalidated,
         as_of=as_of,
         trace=trace,
+        **arm_limits,
     )
     if require_rerank and trace is not None and (
         trace.post_rerank is None
@@ -2489,6 +2496,7 @@ def cmd_synthesize(args: argparse.Namespace) -> int:
         llm_summarize=args.llm_summarize,
         recaller=recaller,
         llm=llm,
+        arm_depth=getattr(args, "_arm_depth", None),
     )
     if args.format == "json":
         print(json.dumps(result.to_json(), ensure_ascii=False, indent=2))
@@ -2534,6 +2542,7 @@ def cmd_answer(args: argparse.Namespace) -> int:
                 "recaller": recaller,
                 "retry_with_expansion": True,
                 "expansion_llm": llm,
+                "arm_depth": getattr(args, "_arm_depth", None),
             }
         )
     gen = AnswerGenerator(**answer_generator_kwargs)
@@ -3931,6 +3940,7 @@ def build_parser(config_light: bool = False) -> argparse.ArgumentParser:
         graph_database=cfg.graph.database,
         secret_policy=cfg.ingest.secret_policy,
         _overall_deadline=cfg.recall.overall_deadline,
+        _arm_depth=cfg.recall.arm_depth,
         _remote_window_size=cfg.ingest.remote_window_size,
     )
     sub = p.add_subparsers(dest="command", required=True)
@@ -5251,6 +5261,7 @@ def cmd_serve(args: argparse.Namespace) -> int:
         bm25_paths=list(args.bm25_path) if args.bm25_path else None,
         vector_floor=max(0, int(args.vector_floor)),
         overall_deadline=getattr(args, "_overall_deadline", None),
+        arm_depth=getattr(args, "_arm_depth", None),
         remote_window_size=getattr(args, "_remote_window_size", 1),
         rerank_mode=args.rerank_mode,
         token_budget=_effective_token_budget(args),
@@ -5481,6 +5492,7 @@ def cmd_mcp_serve(args: argparse.Namespace) -> int:
         state_path=args.state_path,
         vector_floor=max(0, int(args.vector_floor)),
         overall_deadline=getattr(args, "_overall_deadline", None),
+        arm_depth=getattr(args, "_arm_depth", None),
         remote_window_size=getattr(args, "_remote_window_size", 1),
         rerank_mode=args.rerank_mode,
         token_budget=_effective_token_budget(args),

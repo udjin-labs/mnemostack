@@ -52,6 +52,7 @@ from mnemostack.config import (
     provider_kwargs,
     quantization_kwargs,
     resolve_text_search_mode,
+    validate_arm_depth,
 )
 from mnemostack.embeddings import get_provider
 from mnemostack.embeddings.roles import EmbeddingSpaceError
@@ -911,9 +912,11 @@ class ServerConfig:
     #: Sliding-window chunks for memories written through POST /memories
     #: (ingest.remote_window_size). 1 = none.
     remote_window_size: int = 1
+    arm_depth: int | None = None
 
     def __post_init__(self) -> None:
         SecretPolicy(self.secret_policy)
+        validate_arm_depth(self.arm_depth)
         if self.remote_window_size < 1:
             raise ValueError("remote_window_size must be >= 1")
         # A blank tenant is no tenant: "" would stamp writes with an empty
@@ -958,6 +961,7 @@ class ServerConfig:
             bm25_paths=list(cfg.recall.bm25_paths) or None,
             vector_floor=max(0, int(cfg.recall.vector_floor)),
             overall_deadline=cfg.recall.overall_deadline,
+            arm_depth=cfg.recall.arm_depth,
             rerank_mode=cfg.recall.rerank_mode,
             token_budget=cfg.recall.token_budget,
             auto_record_ior=_env_bool("MNEMOSTACK_AUTO_RECORD_IOR"),
@@ -1485,6 +1489,7 @@ def build_app(config: ServerConfig | None = None) -> FastAPI:
             recaller=recaller,
             timestamp_key=cfg.timestamp_key,
             timestamp_format=cfg.timestamp_format,
+            arm_depth=cfg.arm_depth,
         )
         reranker: Reranker | None = Reranker(
             llm=llm,
@@ -1697,6 +1702,9 @@ def build_app(config: ServerConfig | None = None) -> FastAPI:
         # full_pipeline=False the reranker is off by request, not degraded.
         if full_pipeline and reranker is None:
             trace.mark("reranker:unavailable")
+        arm_limits: dict[str, Any] = {}
+        if cfg.arm_depth is not None:
+            arm_limits.update(vector_limit=cfg.arm_depth, bm25_limit=cfg.arm_depth)
         results = recall_flow(
             recaller,
             query,
@@ -1711,6 +1719,7 @@ def build_app(config: ServerConfig | None = None) -> FastAPI:
             include_invalidated=include_invalidated,
             as_of=as_of,
             tenant=tenant,
+            **arm_limits,
         )
         # Asymmetric on purpose: the request can only opt OUT. The client
         # pays nothing for this, while the SERVER pays for the LLM call
@@ -1743,6 +1752,7 @@ def build_app(config: ServerConfig | None = None) -> FastAPI:
                 include_invalidated=include_invalidated,
                 as_of=as_of,
                 tenant=tenant,
+                **arm_limits,
             )
             if retried:
                 # Labelled with the tenant: this is the only server counter

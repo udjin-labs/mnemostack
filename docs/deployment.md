@@ -721,6 +721,20 @@ For Mnemostack, start with normal application logs. Increase verbosity only whil
 
 ## Scaling
 
+Set `recall.arm_depth` (or `MNEMOSTACK_RECALL_ARM_DEPTH`) to control how many
+candidates each retrieval arm requests per query. On a point-in-time query,
+if the first vector window contains only expired memories, the vector fallback
+can return candidates up to the request window. The graph arm keeps
+its own cap of 10 (`MemgraphRetriever(max_nodes=10)`).
+
+When ranking is enabled, the fused candidate window can grow to at least the
+configured depth. The built-in LLM reranker ranks only the top 20 candidates.
+A scoring reranker supplied through `build_server(reranker=...)` or the SDK can
+rank a deeper list up to its own `max_items`. Query expansion uses the same arm
+depth for each variant and caps the merged pool at the flow's candidate window.
+Vector-floor and token-budget rules still apply. With the setting unset, regular
+recall uses 20 candidates per arm and CLI synthesis uses its fact limit.
+
 ### Lexical search beyond the in-process BM25
 
 The in-process lexical arm (BM25 over `bm25_paths`) holds its corpus
