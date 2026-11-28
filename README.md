@@ -299,6 +299,7 @@ Built-in profiles cover OpenClaw webchat and Telegram envelopes; pass `profiles=
 | `MNEMOSTACK_EMBEDDING_MODEL` / `MNEMOSTACK_LLM_MODEL` | Override the embedding / LLM model name | CLI / HTTP / MCP |
 | `MNEMOSTACK_VECTOR_HOST` / `MNEMOSTACK_VECTOR_COLLECTION` | Aliases for the Qdrant URL / collection | CLI / HTTP / MCP |
 | `MNEMOSTACK_VECTOR_FLOOR` | Keep top-N raw vector hits in results even when fusion/rerank would drop them (0 = off) | Recall tuning |
+| `MNEMOSTACK_RECALL_ARM_DEPTH` | Candidates per retrieval arm (`recall.arm_depth` in YAML, integer 1–500). Null in YAML keeps the default depth, normally 20 | CLI / HTTP / MCP recall |
 | `MNEMOSTACK_RECALL_OVERALL_DEADLINE` | Optional shared recall deadline in seconds, positive and finite; unset disables it | Recall tuning |
 | `MNEMOSTACK_RERANK_MODE` | LLM reranker mode: `relevant_only` (default) or `full_reorder` | HTTP / MCP runtime reranker |
 | `MNEMOSTACK_TOKEN_BUDGET` | Default recall token budget — cut results to the ranked prefix that fits (unset = off) | CLI / HTTP / MCP recall surfaces |

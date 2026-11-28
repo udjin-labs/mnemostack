@@ -571,9 +571,10 @@ def test_inference_retry_threads_validity_into_sub_recall(monkeypatch, sample_me
 
     class _StubRecaller:
         def recall(self, query, limit=10, filters=None, include_invalidated=False,
-                   as_of=None, **_):
+                   as_of=None, **arm_limits):
             captured["include_invalidated"] = include_invalidated
             captured["as_of"] = as_of
+            captured.update(arm_limits)
             return [
                 RecallResult(id=5, text="fresh evidence", score=0.9,
                              payload={"source": "s.md"}, sources=["vector"]),
@@ -586,6 +587,7 @@ def test_inference_retry_threads_validity_into_sub_recall(monkeypatch, sample_me
         specificity_resolver=False,
         inference_retry=True,
         retry_with_expansion=False,
+        arm_depth=50,
     )
     monkeypatch.setattr(answer_mod, "decompose_query", lambda q, llm: ["sub question"])
 
@@ -600,6 +602,7 @@ def test_inference_retry_threads_validity_into_sub_recall(monkeypatch, sample_me
     # default-current
     assert captured["as_of"] == "2026-03-01"
     assert captured["include_invalidated"] is False
+    assert captured["vector_limit"] == captured["bm25_limit"] == 50
 
 
 def test_expansion_retry_filters_sub_recall_by_validity(sample_memories):
@@ -615,7 +618,9 @@ def test_expansion_retry_filters_sub_recall_by_validity(sample_memories):
         embedding = _StubEmbedding()
 
         def search_many(self, vectors, limit, filters=None, *,
-                        include_invalidated=False, as_of=None):
+                        include_invalidated=False, as_of=None, vector_limit=None):
+            assert vector_limit == 50
+            assert limit == 15
             # search_many now filters for validity itself (per vector, before
             # RRF); mirror that so the retry pool matches the real behavior.
             from mnemostack.recall import filter_by_validity
@@ -634,6 +639,7 @@ def test_expansion_retry_filters_sub_recall_by_validity(sample_memories):
         retry_with_expansion=True,
         specificity_resolver=False,
         inference_retry=False,
+        arm_depth=50,
     )
 
     # default view: the invalidated hit must be filtered out of the retry pool

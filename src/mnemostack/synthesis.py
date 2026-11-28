@@ -165,6 +165,8 @@ def synthesize(
     ``retrievers=[...]`` directly, or pass components used to construct default
     retrievers (``embedding_provider``/``vector_store``, ``bm25_docs``,
     ``memgraph_uri``). Missing or failing backends are skipped.
+    ``arm_depth`` sets the number of candidates per retrieval arm. It takes a
+    positive integer and defaults to ``max_results`` when unset.
     """
     entity = entity.strip()
     if not entity:
@@ -173,6 +175,11 @@ def synthesize(
         raise ValueError("format must be 'markdown' or 'json'")
     if max_results < 1:
         raise ValueError("max_results must be >= 1")
+    arm_depth = kwargs.get("arm_depth")
+    if arm_depth is not None and (
+        isinstance(arm_depth, bool) or not isinstance(arm_depth, int) or arm_depth < 1
+    ):
+        raise ValueError("arm_depth must be a positive integer")
 
     source_filter = _normalize_sources(sources)
     recaller = _filter_recaller(
@@ -193,14 +200,15 @@ def synthesize(
     # shallow copy with the flag set, never mutate the caller's object.
     if kwargs.get("allow_cross_tenant") and recaller is not None:
         recaller = _with_cross_tenant_opt_out(recaller)
+    depth = max_results if arm_depth is None else arm_depth
     raw_results = _query_recaller(
-        recaller, entity, max_results, kwargs.get("filters"), tenant=tenant
+        recaller, entity, max_results, kwargs.get("filters"), tenant=tenant, depth=depth
     )
     raw_results.extend(
         _query_retrievers(
             kwargs.get("retrievers"),
             entity,
-            max_results,
+            depth,
             source_filter,
             kwargs.get("filters"),
             tenant=tenant,
@@ -477,12 +485,23 @@ def _query_recaller(
     filters: dict[str, Any] | None,
     *,
     tenant: str | None = None,
+    depth: int | None = None,
 ) -> list[RecallResult]:
     if recaller is None:
         return []
     from .recall.recaller import CrossTenantRecallError
 
+    depth = max_results if depth is None else depth
+    # Duplicate facts may occupy multiple fused ranks before synthesis dedupes them.
+    pool_limit = max(max_results, depth)
     tkw: dict[str, Any] = {"tenant": tenant} if tenant is not None else {}
+    kwargs = {
+        "limit": pool_limit,
+        "vector_limit": depth,
+        "bm25_limit": depth,
+        "filters": filters,
+        **tkw,
+    }
     try:
         # The wrapper is what gets called, so its own signature decides.
         parameters = inspect.signature(recaller.recall, follow_wrapped=False).parameters
@@ -490,13 +509,6 @@ def _query_recaller(
         pass
     else:
         accepts_kwargs = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in parameters.values())
-        kwargs = {
-            "limit": max_results,
-            "vector_limit": max_results,
-            "bm25_limit": max_results,
-            "filters": filters,
-            **tkw,
-        }
         if not accepts_kwargs:
             kwargs = {
                 key: value
@@ -514,16 +526,7 @@ def _query_recaller(
         except Exception:
             return []
     try:
-        return list(
-            recaller.recall(
-                entity,
-                limit=max_results,
-                vector_limit=max_results,
-                bm25_limit=max_results,
-                filters=filters,
-                **tkw,
-            )
-        )
+        return list(recaller.recall(entity, **kwargs))
     except CrossTenantRecallError:
         raise
     except TypeError:
@@ -531,12 +534,12 @@ def _query_recaller(
             # A recaller that cannot take the scope must not run unscoped.
             return []
         try:
-            return list(recaller.recall(entity, limit=max_results, filters=filters))
+            return list(recaller.recall(entity, limit=pool_limit, filters=filters))
         except CrossTenantRecallError:
             raise
         except TypeError:
             try:
-                return list(recaller.recall(entity, limit=max_results))
+                return list(recaller.recall(entity, limit=pool_limit))
             except CrossTenantRecallError:
                 raise
             except Exception:

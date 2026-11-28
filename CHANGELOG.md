@@ -7,6 +7,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ## [Unreleased]
 
 ### Added
+- Add `recall.arm_depth` and `MNEMOSTACK_RECALL_ARM_DEPTH` to tune how many
+  candidates each retrieval arm contributes to HTTP, MCP, and CLI recall.
 - Add the built-in `openai` embedding provider for CLI indexing and search,
   HTTP, and MCP. It reads `OPENAI_API_KEY` and defaults to
   `text-embedding-3-small` with 1536 dimensions.

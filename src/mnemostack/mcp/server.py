@@ -26,7 +26,7 @@ except ImportError:  # pragma: no cover
     StrictInt = int  # type: ignore[assignment, misc]
     _FASTMCP_AVAILABLE = False
 
-from ..config import Config, provider_kwargs, quantization_kwargs
+from ..config import Config, provider_kwargs, quantization_kwargs, validate_arm_depth
 from ..embeddings import get_provider
 from ..embeddings.roles import EmbeddingSpaceError
 from ..feedback import apply_feedback
@@ -172,6 +172,7 @@ def build_server(
     secret_policy: str = "off",
     overall_deadline: float | None = None,
     remote_window_size: int = 1,
+    arm_depth: int | None = None,
 ) -> Any:
     """Build and return a configured FastMCP server.
 
@@ -195,6 +196,7 @@ def build_server(
         transport: stdio binds one process key; http requires each request's Bearer key
         remote_window_size: sliding-window chunks for memories written by
             ``mnemostack_remember`` (``ingest.remote_window_size``); 1 = none
+        arm_depth: candidates per retrieval arm; None keeps the default depth
         reranker: a ready reranker instance used as-is (any object with
             ``rerank(query, results)``). When provided, the server does NOT
             resolve an answer LLM for reranking purposes, so a scoring
@@ -236,6 +238,7 @@ def build_server(
     from ..ingest_policy import IngestPolicyError, SecretPolicy
 
     ingest_policy = SecretPolicy(secret_policy)
+    validate_arm_depth(arm_depth)
     if remote_window_size < 1:
         raise ValueError("remote_window_size must be >= 1")
     if timestamp_format not in ("iso", "epoch", "epoch_ms"):
@@ -505,6 +508,7 @@ def build_server(
                 recaller=_get_recaller(),
                 timestamp_key=timestamp_key,
                 timestamp_format=timestamp_format,
+                arm_depth=arm_depth,
             ),
         )
 
@@ -585,6 +589,8 @@ def build_server(
             as_of=as_of,
             tenant=tenant,
         )
+        if arm_depth is not None:
+            flow_kwargs.update(vector_limit=arm_depth, bm25_limit=arm_depth)
         if recall_middleware is not None:
             # The middleware receives the REAL flow as its first argument, so
             # it can wrap policy around the call (widen pools, merge, re-rank)
@@ -1473,6 +1479,7 @@ def main() -> None:
                                      falling back to ~/.local/state/mnemostack/server-state.json)
         MNEMOSTACK_RERANK_MODE      (default: relevant_only)
         MNEMOSTACK_TOKEN_BUDGET     (default: none — no recall token budget)
+        MNEMOSTACK_RECALL_ARM_DEPTH (candidates per retrieval arm; default: 20)
         MNEMOSTACK_ACCESS_BONUS_MAX (default: 0.25; 0 = no access bonus)
     """
     cfg = Config.load()
@@ -1508,6 +1515,7 @@ def main() -> None:
         state_path=os.environ.get("MNEMOSTACK_STATE_PATH"),
         vector_floor=max(0, int(cfg.recall.vector_floor)),
         overall_deadline=cfg.recall.overall_deadline,
+        arm_depth=cfg.recall.arm_depth,
         rerank_mode=cfg.recall.rerank_mode,
         text_key=cfg.recall.text_key,
         timestamp_key=cfg.recall.timestamp_key,

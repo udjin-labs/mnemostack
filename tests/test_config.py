@@ -54,6 +54,44 @@ graph:
     assert cfg.recall.rrf_k == 60
 
 
+def test_arm_depth_defaults_and_env_precedence(isolated_env, tmp_path):
+    cfg_path = tmp_path / "config.yaml"
+    assert Config.load(cfg_path).recall.arm_depth is None
+    cfg_path.write_text("recall: {arm_depth: null}\n")
+    assert Config.load(cfg_path).recall.arm_depth is None
+    cfg_path.write_text("recall: {arm_depth: 1}\n")
+    assert Config.load(cfg_path).recall.arm_depth == 1
+    isolated_env.setenv("MNEMOSTACK_RECALL_ARM_DEPTH", " 500 \t")
+    assert Config.load(cfg_path).recall.arm_depth == 500
+
+
+@pytest.mark.parametrize("value", ["", " \t"])
+def test_blank_arm_depth_env_leaves_config_unchanged(isolated_env, tmp_path, value):
+    cfg_path = tmp_path / "config.yaml"
+    isolated_env.setenv("MNEMOSTACK_RECALL_ARM_DEPTH", value)
+    assert Config.load(cfg_path).recall.arm_depth is None
+    cfg_path.write_text("recall: {arm_depth: 50}\n")
+    assert Config.load(cfg_path).recall.arm_depth == 50
+
+
+@pytest.mark.parametrize("value", ["0", "-1", "501", "2.0", "true", "'50'", "[]", "{}"])
+def test_invalid_arm_depth_in_yaml(isolated_env, tmp_path, value):
+    cfg_path = tmp_path / "config.yaml"
+    cfg_path.write_text(f"recall:\n  arm_depth: {value}\n")
+    with pytest.raises(ValueError, match=r"recall\.arm_depth must be an integer from 1 to 500"):
+        Config.load(cfg_path)
+
+
+@pytest.mark.parametrize("value", ["0", "-1", "501", "2.0", "true", "many", "1_0", "５０", "+50"])
+def test_invalid_arm_depth_in_env_fails_at_startup(isolated_env, tmp_path, capsys, value):
+    from mnemostack.cli import main
+
+    isolated_env.setenv("MNEMOSTACK_CONFIG", str(tmp_path / "config.yaml"))
+    isolated_env.setenv("MNEMOSTACK_RECALL_ARM_DEPTH", value)
+    assert main(["serve"]) == 2
+    assert "recall.arm_depth" in capsys.readouterr().err
+
+
 def test_provider_kwargs_include_configured_models(isolated_env, tmp_path):
     cfg_path = tmp_path / "config.yaml"
     cfg_path.write_text(

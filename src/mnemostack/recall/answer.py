@@ -475,7 +475,10 @@ class AnswerGenerator:
         context_fields: Sequence[str] | None = None,
         timestamp_key: str | None = None,
         timestamp_format: str | None = None,
+        arm_depth: int | None = None,
     ):
+        if arm_depth is not None and arm_depth < 1:
+            raise ValueError("arm_depth must be >= 1")
         self.llm = llm
         self.max_memories = max_memories
         self.max_tokens = max_tokens
@@ -519,6 +522,7 @@ class AnswerGenerator:
         self.specificity_resolver = specificity_resolver
         self.inference_retry = inference_retry
         self.recaller = recaller
+        self.arm_depth = arm_depth
         self.retry_with_expansion = retry_with_expansion
         self.expansion_llm = expansion_llm
         self.question_classifier = question_classifier or classify_question
@@ -843,6 +847,8 @@ class AnswerGenerator:
         # RRF, so a stale hit recurring across expanded vectors can't be boosted
         # into the merged context ahead of a valid single-vector hit.
         tkw: dict[str, Any] = {"tenant": tenant} if tenant is not None else {}
+        if self.arm_depth is not None:
+            tkw["vector_limit"] = self.arm_depth
 
         def search():
             return self.recaller.search_many(
@@ -926,6 +932,8 @@ class AnswerGenerator:
 
         sub_results: list[list[RecallResult]] = []
         tkw: dict[str, Any] = {"tenant": tenant} if tenant is not None else {}
+        if self.arm_depth is not None:
+            tkw.update(vector_limit=self.arm_depth, bm25_limit=self.arm_depth)
         for sub_query in sub_queries:
             if _expired(trace):
                 break

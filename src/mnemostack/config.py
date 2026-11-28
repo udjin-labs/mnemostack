@@ -308,6 +308,13 @@ def normalize_tenant(value: Any) -> Any:
     return value
 
 
+def validate_arm_depth(value: object) -> None:
+    if value is not None and (
+        isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= 500
+    ):
+        raise ValueError(f"recall.arm_depth must be an integer from 1 to 500 or null, got {value!r}")
+
+
 @dataclass
 class RecallConfig:
     rrf_k: int = 60  # Legacy config field; pass rrf_k directly to the SDK Recaller.
@@ -345,6 +352,7 @@ class RecallConfig:
     #: searching all of them (CrossTenantRecallError).
     tenant: str | None = None
     overall_deadline: float | None = None
+    arm_depth: int | None = None
 
 
 @dataclass
@@ -456,6 +464,7 @@ class Config:
         from .recall.deadline import validate_deadline
 
         validate_deadline(cfg.recall.overall_deadline)
+        validate_arm_depth(cfg.recall.arm_depth)
         cfg.recall.tenant = normalize_tenant(cfg.recall.tenant)
 
         # Same startup-rejection contract for every source (file AND env): a
@@ -587,6 +596,7 @@ def _apply_env_overrides(cfg: Config) -> Config:
         MNEMOSTACK_VECTOR_FLOOR
         MNEMOSTACK_RERANK_MODE      (relevant_only | full_reorder)
         MNEMOSTACK_TOKEN_BUDGET     (default recall token budget; unset = none)
+        MNEMOSTACK_RECALL_ARM_DEPTH (candidates per retrieval arm)
         MNEMOSTACK_TEXT_KEY         (payload key holding chunk text)
         MNEMOSTACK_TIMESTAMP_KEY    (payload key holding the timestamp)
         MNEMOSTACK_TIMESTAMP_FORMAT (iso | epoch | epoch_ms)
@@ -703,6 +713,16 @@ def _apply_env_overrides(cfg: Config) -> Config:
         cfg.graph.health_timeout = float(v)
 
     # Recall
+    if value := env.get("MNEMOSTACK_RECALL_ARM_DEPTH", "").strip():
+        try:
+            if not (value.isascii() and value.isdecimal()):
+                raise ValueError
+            cfg.recall.arm_depth = int(value)
+        except ValueError:
+            raise ValueError(
+                "MNEMOSTACK_RECALL_ARM_DEPTH (recall.arm_depth) must be an integer "
+                f"from 1 to 500, got {value!r}"
+            ) from None
     if "MNEMOSTACK_RECALL_OVERALL_DEADLINE" in env:
         from .recall.deadline import validate_deadline
 
@@ -796,6 +816,7 @@ recall:
   tenant: null            # scope every recall to this tenant (MNEMOSTACK_TENANT)
   rerank_mode: relevant_only  # relevant_only | full_reorder
   token_budget: null          # e.g. 2000 = trim recall results to ~2000 text tokens; 0/null = off
+  arm_depth: null             # 1–500 candidates per arm; null keeps the default depth
   # Payload schema of the collection recall reads (a pre-existing collection
   # keeps its own field names; timestamps may be numeric epochs):
   text_key: text

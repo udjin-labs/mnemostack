@@ -262,6 +262,9 @@ def test_new_knobs_stay_at_the_positional_tail():
         "timestamp_key", "timestamp_format", "text_search",
         "resolve_roots", "ollama_host", "embedding_timeout", "record_access",
         "retry_on_weak", "retry_weak_below", "access_bonus_max",
+        "llm_host", "llm_timeout", "default_tenant", "allow_cross_tenant",
+        "quantization_rescore", "quantization_oversampling", "hnsw_ef", "secret_policy",
+        "overall_deadline", "timestamp_index", "remote_window_size", "arm_depth",
     ]
     assert field_names[: len(settled_prefix)] == settled_prefix, (
         "a field was inserted or reordered inside the settled prefix; append instead"
@@ -271,7 +274,7 @@ def test_new_knobs_stay_at_the_positional_tail():
     from mnemostack.mcp import build_server
 
     params = list(inspect.signature(build_server).parameters)
-    assert params[-17:] == [
+    assert params[-18:] == [
         "ollama_host",
         "embedding_timeout",
         "reranker",
@@ -289,6 +292,7 @@ def test_new_knobs_stay_at_the_positional_tail():
         "secret_policy",
         "overall_deadline",
         "remote_window_size",
+        "arm_depth",
     ]
 
 
