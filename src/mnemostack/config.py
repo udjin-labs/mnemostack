@@ -315,6 +315,16 @@ def validate_arm_depth(value: object) -> None:
         raise ValueError(f"recall.arm_depth must be an integer from 1 to 500 or null, got {value!r}")
 
 
+DEFAULT_DECISIONS_MODEL = "gpt-6-luna"
+
+
+def validate_reranker_settings(backend: object, decisions_model: object) -> None:
+    if backend not in ("llm", "decisions"):
+        raise ValueError("recall.reranker_backend must be one of: llm, decisions")
+    if not isinstance(decisions_model, str) or not decisions_model.strip():
+        raise ValueError("recall.decisions_model must be a non-empty string")
+
+
 @dataclass
 class RecallConfig:
     rrf_k: int = 60  # Legacy config field; pass rrf_k directly to the SDK Recaller.
@@ -353,6 +363,8 @@ class RecallConfig:
     tenant: str | None = None
     overall_deadline: float | None = None
     arm_depth: int | None = None
+    reranker_backend: str = "llm"
+    decisions_model: str = DEFAULT_DECISIONS_MODEL
 
 
 @dataclass
@@ -465,6 +477,8 @@ class Config:
 
         validate_deadline(cfg.recall.overall_deadline)
         validate_arm_depth(cfg.recall.arm_depth)
+        validate_reranker_settings(cfg.recall.reranker_backend, cfg.recall.decisions_model)
+        cfg.recall.decisions_model = cfg.recall.decisions_model.strip()
         cfg.recall.tenant = normalize_tenant(cfg.recall.tenant)
 
         # Same startup-rejection contract for every source (file AND env): a
@@ -595,6 +609,8 @@ def _apply_env_overrides(cfg: Config) -> Config:
         MNEMOSTACK_BM25_PATHS       (os.pathsep-separated)
         MNEMOSTACK_VECTOR_FLOOR
         MNEMOSTACK_RERANK_MODE      (relevant_only | full_reorder)
+        MNEMOSTACK_RERANKER_BACKEND (llm | decisions)
+        MNEMOSTACK_DECISIONS_MODEL  (default: gpt-6-luna)
         MNEMOSTACK_TOKEN_BUDGET     (default recall token budget; unset = none)
         MNEMOSTACK_RECALL_ARM_DEPTH (candidates per retrieval arm)
         MNEMOSTACK_TEXT_KEY         (payload key holding chunk text)
@@ -742,6 +758,10 @@ def _apply_env_overrides(cfg: Config) -> Config:
         cfg.recall.vector_floor = max(0, int(v))
     if v := env.get("MNEMOSTACK_RERANK_MODE"):
         cfg.recall.rerank_mode = v
+    if v := env.get("MNEMOSTACK_RERANKER_BACKEND"):
+        cfg.recall.reranker_backend = v
+    if v := env.get("MNEMOSTACK_DECISIONS_MODEL"):
+        cfg.recall.decisions_model = v
     if v := env.get("MNEMOSTACK_TOKEN_BUDGET"):
         # <= 0 is normalized to "no budget" by Config.load
         cfg.recall.token_budget = int(v)
@@ -815,6 +835,8 @@ recall:
   vector_floor: 0
   tenant: null            # scope every recall to this tenant (MNEMOSTACK_TENANT)
   rerank_mode: relevant_only  # relevant_only | full_reorder
+  reranker_backend: llm       # llm | decisions
+  decisions_model: gpt-6-luna  # used with decisions; set OPENAI_API_KEY in the environment
   token_budget: null          # e.g. 2000 = trim recall results to ~2000 text tokens; 0/null = off
   arm_depth: null             # 1–500 candidates per arm; null keeps the default depth
   # Payload schema of the collection recall reads (a pre-existing collection

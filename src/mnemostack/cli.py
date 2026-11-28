@@ -23,6 +23,7 @@ from typing import Any
 from . import __version__
 from .config import (
     DEFAULT_CONFIG_PATHS,
+    DEFAULT_DECISIONS_MODEL,
     Config,
     _builtin_openai_registered,
     generate_example_config,
@@ -59,6 +60,7 @@ from .recall import (
     recall_flow,
     sum_tokens,
 )
+from .recall.decisions import DecisionsConfigError, build_decisions_reranker, read_decisions_api_key
 from .recall.pipeline import (
     MAX_ACCESS_BONUS_MAX,
     FileStateStore,
@@ -67,6 +69,7 @@ from .recall.pipeline import (
     resolve_access_bonus_max,
 )
 from .recall.recaller import CrossTenantRecallError
+from .recall.reranker import RecallReranker
 from .synthesis import synthesize
 from .vector import VectorStore
 from .vector.patch import (
@@ -2053,6 +2056,18 @@ def cmd_doctor(args: argparse.Namespace) -> int:
             f"invalid rerank_mode '{cfg.recall.rerank_mode}'",
             f"set recall.rerank_mode to one of: {', '.join(sorted(RERANK_MODES))}",
         )
+    if cfg.recall.reranker_backend == "decisions":
+        from .embeddings.openai import API_KEY_ENV
+
+        try:
+            read_decisions_api_key()
+        except DecisionsConfigError as exc:
+            add(
+                "reranker",
+                "misconfig",
+                str(exc),
+                f"set {API_KEY_ENV}",
+            )
     # timestamp_format is the other stable config enum: a typo here passes
     # config load but makes TemporalRetriever construction raise at serve
     # time — doctor must flag it, not report a false green.
@@ -2255,12 +2270,22 @@ def _add_validity_recall_flags(parser: argparse.ArgumentParser) -> None:
     )
 
 
+def _configured_decisions_reranker(args: argparse.Namespace) -> RecallReranker | None:
+    if not getattr(args, "raw", False) and getattr(args, "_reranker_backend", "llm") == "decisions":
+        return build_decisions_reranker(
+            getattr(args, "_decisions_model", DEFAULT_DECISIONS_MODEL),
+            getattr(args, "_arm_depth", None),
+        )
+    return None
+
+
 def _recall_for_cli(
-    args: argparse.Namespace, recaller, query: str, limit: int, *, trace=None
+    args: argparse.Namespace, recaller, query: str, limit: int, *,
+    reranker: RecallReranker | None = None, trace=None,
 ):
     """Run the same recall flow as the HTTP and MCP servers.
 
-    Applies the configurable pipeline and the fail-open LLM reranker so the CLI
+    Applies the configurable pipeline and the fail-open reranker so the CLI
     ranks results identically to the serving surfaces. `--raw` skips both
     and returns plain fused recall (the historical CLI behavior); filters
     apply on both paths.
@@ -2303,21 +2328,21 @@ def _recall_for_cli(
         timestamp_format=_ts_fmt,
         **{f"graph_{k}": v for k, v in _graph_auth(args).items()},
     )
-    reranker = None
-    try:
-        reranker = Reranker(
-            llm=get_llm(
-                getattr(args, "llm", "gemini"),
-                **_llm_build_kwargs(args, getattr(args, "llm", "gemini")),
-            ),
-            max_items=20,
-            rerank_mode=getattr(args, "rerank_mode", None) or "relevant_only",
-        )
-    except Exception:  # noqa: BLE001 — no LLM key: search still works, unranked by LLM
-        if require_rerank:
-            print("error: --require-rerank: reranker unavailable", file=sys.stderr)
-            raise SystemExit(2) from None
-        print("warning: reranker unavailable; continuing without LLM reranking", file=sys.stderr)
+    if reranker is None:
+        try:
+            reranker = Reranker(
+                llm=get_llm(
+                    getattr(args, "llm", "gemini"),
+                    **_llm_build_kwargs(args, getattr(args, "llm", "gemini")),
+                ),
+                max_items=20,
+                rerank_mode=getattr(args, "rerank_mode", None) or "relevant_only",
+            )
+        except Exception:  # noqa: BLE001 — no LLM key: search still works, unranked by LLM
+            if require_rerank:
+                print("error: --require-rerank: reranker unavailable", file=sys.stderr)
+                raise SystemExit(2) from None
+            print("warning: reranker unavailable; continuing without LLM reranking", file=sys.stderr)
     if require_rerank and trace is None:
         trace = RecallTrace()
     results = recall_flow(
@@ -2378,6 +2403,7 @@ def cmd_invalidate(args: argparse.Namespace) -> int:
 
 
 def cmd_search(args: argparse.Namespace) -> int:
+    reranker = _configured_decisions_reranker(args)
     profile = _apply_tier(args)
     provider = get_provider(args.provider, **_provider_kwargs_from_args(args))
     store = VectorStore(
@@ -2394,7 +2420,8 @@ def cmd_search(args: argparse.Namespace) -> int:
         return 2
 
     recaller = _build_recaller(args, provider, store)
-    results = _recall_for_cli(args, recaller, args.query, args.limit)
+    recall_kw = {"reranker": reranker} if reranker is not None else {}
+    results = _recall_for_cli(args, recaller, args.query, args.limit, **recall_kw)
 
     if args.json:
         snippet_chars = profile["snippet_chars"] if profile else None
@@ -2506,6 +2533,7 @@ def cmd_synthesize(args: argparse.Namespace) -> int:
 
 
 def cmd_answer(args: argparse.Namespace) -> int:
+    reranker = _configured_decisions_reranker(args)
     profile = _apply_tier(args)
     provider = get_provider(args.provider, **_provider_kwargs_from_args(args))
     store = VectorStore(
@@ -2521,15 +2549,18 @@ def cmd_answer(args: argparse.Namespace) -> int:
         )
         return 2
 
+    llm = get_llm(args.llm, **_llm_build_kwargs(args, args.llm)) if reranker is not None else None
     recaller = _build_recaller(args, provider, store)
     from .recall.trace import RecallTrace
 
     trace_kw: dict[str, Any] = {}
     if getattr(recaller, "overall_deadline", None) is not None:
         trace_kw["trace"] = RecallTrace()
-    results = _recall_for_cli(args, recaller, args.query, args.limit, **trace_kw)
+    rerank_kw = {"reranker": reranker} if reranker is not None else {}
+    results = _recall_for_cli(args, recaller, args.query, args.limit, **rerank_kw, **trace_kw)
+    if llm is None:
+        llm = get_llm(args.llm, **_llm_build_kwargs(args, args.llm))
 
-    llm = get_llm(args.llm, **_llm_build_kwargs(args, args.llm))
     answer_generator_kwargs = {
         "llm": llm,
         "confidence_threshold": args.min_confidence,
@@ -3941,6 +3972,8 @@ def build_parser(config_light: bool = False) -> argparse.ArgumentParser:
         secret_policy=cfg.ingest.secret_policy,
         _overall_deadline=cfg.recall.overall_deadline,
         _arm_depth=cfg.recall.arm_depth,
+        _reranker_backend=cfg.recall.reranker_backend,
+        _decisions_model=cfg.recall.decisions_model,
         _remote_window_size=cfg.ingest.remote_window_size,
     )
     sub = p.add_subparsers(dest="command", required=True)
@@ -5264,6 +5297,8 @@ def cmd_serve(args: argparse.Namespace) -> int:
         arm_depth=getattr(args, "_arm_depth", None),
         remote_window_size=getattr(args, "_remote_window_size", 1),
         rerank_mode=args.rerank_mode,
+        reranker_backend=getattr(args, "_reranker_backend", "llm"),
+        decisions_model=getattr(args, "_decisions_model", DEFAULT_DECISIONS_MODEL),
         token_budget=_effective_token_budget(args),
         state_path=args.state_path,
         auto_record_ior=(
@@ -5495,6 +5530,8 @@ def cmd_mcp_serve(args: argparse.Namespace) -> int:
         arm_depth=getattr(args, "_arm_depth", None),
         remote_window_size=getattr(args, "_remote_window_size", 1),
         rerank_mode=args.rerank_mode,
+        reranker_backend=getattr(args, "_reranker_backend", "llm"),
+        decisions_model=getattr(args, "_decisions_model", DEFAULT_DECISIONS_MODEL),
         token_budget=_effective_token_budget(args),
         # Honor the env toggles too (parity with serve / the MCP main()).
         auth_enabled=auth_enabled,
@@ -5599,7 +5636,10 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         return args.func(args)
-    except (ProviderProbeError, EmbeddingSpaceError, CrossTenantRecallError, IngestPolicyError) as e:
+    except (
+        ProviderProbeError, EmbeddingSpaceError, CrossTenantRecallError, IngestPolicyError,
+        DecisionsConfigError,
+    ) as e:
         # Typed, operator-actionable refusals (dimension undiscoverable,
         # embedding spaces would mix) follow the CLI's error convention —
         # a clean message and exit 2, never a raw traceback.

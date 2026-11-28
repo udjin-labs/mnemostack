@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import logging
 import os
+import sys
 import threading
 from collections.abc import Callable
 from typing import Annotated, Any
@@ -26,7 +27,14 @@ except ImportError:  # pragma: no cover
     StrictInt = int  # type: ignore[assignment, misc]
     _FASTMCP_AVAILABLE = False
 
-from ..config import Config, provider_kwargs, quantization_kwargs, validate_arm_depth
+from ..config import (
+    DEFAULT_DECISIONS_MODEL,
+    Config,
+    provider_kwargs,
+    quantization_kwargs,
+    validate_arm_depth,
+    validate_reranker_settings,
+)
 from ..embeddings import get_provider
 from ..embeddings.roles import EmbeddingSpaceError
 from ..feedback import apply_feedback
@@ -65,8 +73,10 @@ from ..recall import (
     sum_tokens,
 )
 from ..recall.deadline import get_deadline
+from ..recall.decisions import DecisionsConfigError, build_decisions_reranker
 from ..recall.filters import validate_filters
 from ..recall.pipeline import FileStateStore, default_state_path
+from ..recall.reranker import RecallReranker
 from ..remote_windows import member_retraction
 from ..vector import VectorStore
 
@@ -135,7 +145,7 @@ def build_server(
     # Extension hooks (tail-appended): a downstream deployment previously had
     # to monkeypatch module attributes to supply its own reranker or wrap the
     # recall flow — both fragile by construction.
-    reranker: Reranker | None = None,
+    reranker: RecallReranker | None = None,
     recall_middleware: Callable[..., list[Any]] | None = None,
     # Quota store for the remember tool's per-tenant storage cap — the same
     # file `serve --quotas-file` reads. Tail-appended; None falls back to
@@ -173,6 +183,8 @@ def build_server(
     overall_deadline: float | None = None,
     remote_window_size: int = 1,
     arm_depth: int | None = None,
+    reranker_backend: str = "llm",
+    decisions_model: str = DEFAULT_DECISIONS_MODEL,
 ) -> Any:
     """Build and return a configured FastMCP server.
 
@@ -197,11 +209,13 @@ def build_server(
         remote_window_size: sliding-window chunks for memories written by
             ``mnemostack_remember`` (``ingest.remote_window_size``); 1 = none
         arm_depth: candidates per retrieval arm; None keeps the default depth
+        reranker_backend: built-in reranker to use, either "llm" or "decisions"
+        decisions_model: model to use with the OpenAI Decisions API
         reranker: a ready reranker instance used as-is (any object with
             ``rerank(query, results)``). When provided, the server does NOT
             resolve an answer LLM for reranking purposes, so a scoring
-            reranker works with no generative LLM configured. None = build
-            the default LLM reranker internally.
+            reranker works with no generative LLM configured. None = use
+            the configured backend.
         recall_middleware: optional policy wrapper around the recall flow,
             called as ``middleware(recall_flow, recaller, query, limit,
             **kwargs)`` and expected to return the result list. The real
@@ -239,6 +253,10 @@ def build_server(
 
     ingest_policy = SecretPolicy(secret_policy)
     validate_arm_depth(arm_depth)
+    if reranker is None:
+        validate_reranker_settings(reranker_backend, decisions_model)
+        if reranker_backend == "decisions":
+            reranker = build_decisions_reranker(decisions_model, arm_depth)
     if remote_window_size < 1:
         raise ValueError("remote_window_size must be >= 1")
     if timestamp_format not in ("iso", "epoch", "epoch_ms"):
@@ -566,7 +584,6 @@ def build_server(
         as_of: str | None = None,
         tenant: str | None = None,
     ) -> tuple[list[Any], RecallTrace]:
-        validate_filters(filters)
         trace = RecallTrace()
         recaller = _get_recaller()
         try:
@@ -769,9 +786,11 @@ def build_server(
         """
         try:
             principal = _authorize("read")
+            tenant = _tenant_of(principal)
+            validate_filters(filters)
             results, trace = _run_recall(
                 query, limit, filters, token_budget, include_invalidated, as_of,
-                tenant=_tenant_of(principal),
+                tenant=tenant,
             )
             response = {
                 "ok": True,
@@ -861,10 +880,11 @@ def build_server(
         try:
             principal = _authorize("read")
             tenant = _tenant_of(principal)
+            validate_filters(filters)
+            gen = _get_answer_gen()
             memories, trace = _run_recall(
                 query, limit, filters, effective_budget, include_invalidated, as_of, tenant=tenant
             )
-            gen = _get_answer_gen()
             # recall_filters keeps the generator's retry sub-recalls inside
             # the same filtered scope; the budget must reach the generator
             # too, or those sub-recalls would prompt unbudgeted. tenant scopes
@@ -1478,6 +1498,8 @@ def main() -> None:
         MNEMOSTACK_STATE_PATH       (default: $XDG_STATE_HOME/mnemostack/server-state.json,
                                      falling back to ~/.local/state/mnemostack/server-state.json)
         MNEMOSTACK_RERANK_MODE      (default: relevant_only)
+        MNEMOSTACK_RERANKER_BACKEND (llm | decisions)
+        MNEMOSTACK_DECISIONS_MODEL  (default: gpt-6-luna)
         MNEMOSTACK_TOKEN_BUDGET     (default: none — no recall token budget)
         MNEMOSTACK_RECALL_ARM_DEPTH (candidates per retrieval arm; default: 20)
         MNEMOSTACK_ACCESS_BONUS_MAX (default: 0.25; 0 = no access bonus)
@@ -1489,49 +1511,55 @@ def main() -> None:
         "yes",
         "on",
     }
-    mcp = build_server(
-        collection=cfg.vector.collection,
-        embedding_provider=cfg.embedding.provider,
-        embedding_model=cfg.embedding.model,
-        ollama_host=cfg.embedding.ollama_host,
-        embedding_timeout=cfg.embedding.timeout,
-        llm_provider=cfg.llm.provider,
-        llm_model=cfg.llm.model,
-        llm_host=cfg.llm.host,
-        llm_timeout=cfg.llm.timeout,
-        default_tenant=cfg.recall.tenant,
-        allow_cross_tenant=os.environ.get("MNEMOSTACK_ALLOW_CROSS_TENANT", "").strip().lower()
-        in {"1", "true", "yes", "on"},
-        quantization_rescore=cfg.vector.quantization_rescore,
-        quantization_oversampling=cfg.vector.quantization_oversampling,
-        hnsw_ef=cfg.vector.hnsw_ef,
-        qdrant_host=cfg.vector.host,
-        memgraph_uri=cfg.graph.uri,
-        graph_user=cfg.graph.user,
-        graph_password=cfg.graph.password,
-        graph_database=cfg.graph.database,
-        graph_timeout=cfg.graph.timeout,
-        bm25_paths=list(cfg.recall.bm25_paths) or None,
-        state_path=os.environ.get("MNEMOSTACK_STATE_PATH"),
-        vector_floor=max(0, int(cfg.recall.vector_floor)),
-        overall_deadline=cfg.recall.overall_deadline,
-        arm_depth=cfg.recall.arm_depth,
-        rerank_mode=cfg.recall.rerank_mode,
-        text_key=cfg.recall.text_key,
-        timestamp_key=cfg.recall.timestamp_key,
-        timestamp_format=cfg.recall.timestamp_format,
-        secret_policy=cfg.ingest.secret_policy,
-        remote_window_size=cfg.ingest.remote_window_size,
-        text_search=cfg.recall.text_search,
-        resolve_roots=[
-            p for p in os.environ.get("MNEMOSTACK_RESOLVE_ROOTS", "").split(os.pathsep) if p
-        ],
-        token_budget=cfg.recall.token_budget,
-        auth_enabled=auth_enabled,
-        api_key=os.environ.get("MNEMOSTACK_API_KEY") or None,
-        keys_file=os.environ.get("MNEMOSTACK_KEYS_FILE") or None,
-        access_bonus_max=resolve_access_bonus_max(),
-    )
+    try:
+        mcp = build_server(
+            collection=cfg.vector.collection,
+            embedding_provider=cfg.embedding.provider,
+            embedding_model=cfg.embedding.model,
+            ollama_host=cfg.embedding.ollama_host,
+            embedding_timeout=cfg.embedding.timeout,
+            llm_provider=cfg.llm.provider,
+            llm_model=cfg.llm.model,
+            llm_host=cfg.llm.host,
+            llm_timeout=cfg.llm.timeout,
+            default_tenant=cfg.recall.tenant,
+            allow_cross_tenant=os.environ.get("MNEMOSTACK_ALLOW_CROSS_TENANT", "").strip().lower()
+            in {"1", "true", "yes", "on"},
+            quantization_rescore=cfg.vector.quantization_rescore,
+            quantization_oversampling=cfg.vector.quantization_oversampling,
+            hnsw_ef=cfg.vector.hnsw_ef,
+            qdrant_host=cfg.vector.host,
+            memgraph_uri=cfg.graph.uri,
+            graph_user=cfg.graph.user,
+            graph_password=cfg.graph.password,
+            graph_database=cfg.graph.database,
+            graph_timeout=cfg.graph.timeout,
+            bm25_paths=list(cfg.recall.bm25_paths) or None,
+            state_path=os.environ.get("MNEMOSTACK_STATE_PATH"),
+            vector_floor=max(0, int(cfg.recall.vector_floor)),
+            overall_deadline=cfg.recall.overall_deadline,
+            arm_depth=cfg.recall.arm_depth,
+            rerank_mode=cfg.recall.rerank_mode,
+            reranker_backend=cfg.recall.reranker_backend,
+            decisions_model=cfg.recall.decisions_model,
+            text_key=cfg.recall.text_key,
+            timestamp_key=cfg.recall.timestamp_key,
+            timestamp_format=cfg.recall.timestamp_format,
+            secret_policy=cfg.ingest.secret_policy,
+            remote_window_size=cfg.ingest.remote_window_size,
+            text_search=cfg.recall.text_search,
+            resolve_roots=[
+                p for p in os.environ.get("MNEMOSTACK_RESOLVE_ROOTS", "").split(os.pathsep) if p
+            ],
+            token_budget=cfg.recall.token_budget,
+            auth_enabled=auth_enabled,
+            api_key=os.environ.get("MNEMOSTACK_API_KEY") or None,
+            keys_file=os.environ.get("MNEMOSTACK_KEYS_FILE") or None,
+            access_bonus_max=resolve_access_bonus_max(),
+        )
+    except DecisionsConfigError as error:
+        print(f"error: {error}", file=sys.stderr)
+        raise SystemExit(2) from None
     mcp.run()
 
 

@@ -6,6 +6,16 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+- Add opt-in OpenAI Decisions reranking to HTTP, MCP, and CLI recall.
+  Set `recall.reranker_backend: decisions` and supply `OPENAI_API_KEY`.
+  Decisions sends the query and the first 2,000 characters of each candidate
+  to OpenAI. A weak-recall retry and the recall performed by
+  `mnemostack_answer` each make their own Decisions call when reranking
+  candidates. OpenAI bills each call at about the price of its input tokens.
+  Decisions kept updated facts in the correct order more often than the LLM
+  reranker on the update cases measured.
+
 ## [3.5.0] - 2026-11-28
 
 ### Added

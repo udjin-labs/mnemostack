@@ -141,10 +141,28 @@ mcp = build_server(
 )
 ```
 
-- `reranker=` — a ready instance used as-is. The server then does **not** resolve an answer LLM for reranking purposes, so a scoring reranker (e.g. an HTTP cross-encoder behind `ScoringReranker`) works with no generative LLM configured.
+- `reranker=` — a ready instance that takes precedence over the built-in backend. A scoring reranker (e.g. an HTTP cross-encoder behind `ScoringReranker`) works with no generative LLM configured.
 - `recall_middleware=` — called as `middleware(recall_flow, recaller, query, limit, **kwargs)` for both `mnemostack_search` and the top-level recall inside `mnemostack_answer` (the answer generator's internal retry sub-recalls are not wrapped); it must return the result list. The real `recall_flow` arrives as the first argument, so the middleware forwards `**kwargs` unchanged (never reproducing the flow's keyword contract) and can implement policies like widened multi-pool retrieval with a single re-rank pass. It runs inside the caller's request: keep it thread-safe and fail-open, like the flow it wraps.
 
 Both hooks are **build-time, operator-supplied code — a trust boundary**, not request-derived input. In particular, under `--auth` the tenant confinement holds only for a middleware that forwards `tenant` and `trace` unchanged into the passed `recall_flow` (as documented above): one that drops them, or queries `recaller` directly instead of calling the flow it was given, bypasses the tenant backstops and the trace scrub. Treat a middleware with the same review rigor as the server configuration itself.
+
+### OpenAI Decisions reranking
+
+For `mnemostack mcp-serve`, set `recall.reranker_backend: decisions` or
+`MNEMOSTACK_RERANKER_BACKEND=decisions` and supply `OPENAI_API_KEY` in the
+server environment. The default backend is `llm`. The `recall.decisions_model`
+setting (or `MNEMOSTACK_DECISIONS_MODEL`) defaults to `gpt-6-luna`.
+Python callers can use `build_server(reranker_backend="decisions")` with
+optional `decisions_model=` and `arm_depth=` arguments.
+
+Decisions sends the query and the first 2,000 characters of each candidate
+to OpenAI. A weak-recall retry and the recall performed by
+`mnemostack_answer` each make their own Decisions call when reranking
+candidates. OpenAI bills each call at about the price of its input tokens.
+Decisions scores up to the arm depth (20 by default, capped at 400) and kept
+updated facts in the correct order more often than the LLM reranker on the
+update cases measured. Search works with `llm.provider: none`.
+See [deployment settings](deployment.md#openai-decisions-reranking).
 
 ### Existing collection with a custom embedding provider
 
@@ -420,7 +438,7 @@ On a failed check, a component contains `{"ok": false, "message": "..."}`; on an
 
 ### `mnemostack_search`
 
-**Purpose:** Hybrid recall over indexed memories. Returns top-K results ranked by reciprocal rank fusion across vector recall, temporal recall, optional BM25, and optional Memgraph, refined by the same configurable ranking pipeline and fail-open LLM reranker the HTTP server uses (since 0.5.0 all entry points rank identically).
+**Purpose:** Hybrid recall over indexed memories. Returns top-K results ranked by reciprocal rank fusion across vector recall, temporal recall, optional BM25, and optional Memgraph, refined by the same configurable ranking pipeline and fail-open reranker the HTTP server uses.
 
 **Input parameters:**
 
@@ -893,6 +911,8 @@ These are the MCP-relevant environment variables read by `mnemostack mcp-serve` 
 | `MNEMOSTACK_BM25_PATHS` | unset | File or directory paths for BM25 exact-token retrieval, separated by `os.pathsep` (`:` on Unix, `;` on Windows). |
 | `MNEMOSTACK_RECALL_OVERALL_DEADLINE` | unset | Optional positive finite shared recall budget in seconds (`recall.overall_deadline: null` disables it). Bounds retriever, expansion, vector fallback, reranker and answer LLM waits across retries. Synchronous work already running may finish in the background. |
 | `MNEMOSTACK_RERANK_MODE` | `relevant_only` | LLM reranker contract: `relevant_only` returns a relevant subset, `full_reorder` ranks the whole candidate list. |
+| `MNEMOSTACK_RERANKER_BACKEND` | `llm` | Set to `decisions` to use the OpenAI Decisions API for reranking. Requires `OPENAI_API_KEY`. |
+| `MNEMOSTACK_DECISIONS_MODEL` | `gpt-6-luna` | Model used by the Decisions reranker. |
 | `MNEMOSTACK_TOKEN_BUDGET` | unset | Server-wide default token budget for `mnemostack_search` / `mnemostack_answer`; per-call `token_budget` overrides it. |
 | `MNEMOSTACK_STATE_PATH` | `$XDG_STATE_HOME/mnemostack/server-state.json` (falling back to `~/.local/state/mnemostack/server-state.json`; a legacy `/tmp` state file is migrated once) | JSON state file for feedback and stateful recall stages. **Note:** only read by the module entrypoint (`python -m mnemostack.mcp.server`); the CLI `mnemostack mcp-serve` uses `--state-path` instead (same default). |
 

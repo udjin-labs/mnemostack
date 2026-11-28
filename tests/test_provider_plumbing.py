@@ -274,7 +274,7 @@ def test_new_knobs_stay_at_the_positional_tail():
     from mnemostack.mcp import build_server
 
     params = list(inspect.signature(build_server).parameters)
-    assert params[-18:] == [
+    assert params[-20:] == [
         "ollama_host",
         "embedding_timeout",
         "reranker",
@@ -293,6 +293,8 @@ def test_new_knobs_stay_at_the_positional_tail():
         "overall_deadline",
         "remote_window_size",
         "arm_depth",
+        "reranker_backend",
+        "decisions_model",
     ]
 
 

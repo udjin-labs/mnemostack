@@ -65,6 +65,54 @@ def test_arm_depth_defaults_and_env_precedence(isolated_env, tmp_path):
     assert Config.load(cfg_path).recall.arm_depth == 500
 
 
+def test_decisions_settings_default_and_env_precedence(isolated_env, tmp_path):
+    cfg_path = tmp_path / "config.yaml"
+    recall = Config.load(cfg_path).recall
+    assert (recall.reranker_backend, recall.decisions_model) == ("llm", "gpt-6-luna")
+
+    cfg_path.write_text("recall: {reranker_backend: decisions, decisions_model: file-model}\n")
+    recall = Config.load(cfg_path).recall
+    assert (recall.reranker_backend, recall.decisions_model) == ("decisions", "file-model")
+
+    isolated_env.setenv("MNEMOSTACK_RERANKER_BACKEND", "llm")
+    isolated_env.setenv("MNEMOSTACK_DECISIONS_MODEL", "env-model")
+    recall = Config.load(cfg_path).recall
+    assert (recall.reranker_backend, recall.decisions_model) == ("llm", "env-model")
+
+
+def test_decisions_model_is_stripped_after_loading(isolated_env, tmp_path):
+    cfg_path = tmp_path / "config.yaml"
+    cfg_path.write_text('recall: {decisions_model: " gpt-6-luna "}\n')
+    assert Config.load(cfg_path).recall.decisions_model == "gpt-6-luna"
+
+    isolated_env.setenv("MNEMOSTACK_DECISIONS_MODEL", " env-model \t")
+    assert Config.load(cfg_path).recall.decisions_model == "env-model"
+
+
+@pytest.mark.parametrize(("field", "value"), [
+    ("reranker_backend", "unknown"),
+    ("reranker_backend", "[]"),
+    ("decisions_model", "123"),
+    ("decisions_model", "'   '"),
+    ("decisions_model", "null"),
+])
+def test_invalid_decisions_settings_in_yaml(isolated_env, tmp_path, field, value):
+    cfg_path = tmp_path / "config.yaml"
+    cfg_path.write_text(f"recall: {{{field}: {value}}}\n")
+    with pytest.raises(ValueError, match=rf"recall\.{field}"):
+        Config.load(cfg_path)
+
+
+@pytest.mark.parametrize(("env", "value", "field"), [
+    ("MNEMOSTACK_RERANKER_BACKEND", "unknown", "reranker_backend"),
+    ("MNEMOSTACK_DECISIONS_MODEL", "   ", "decisions_model"),
+])
+def test_invalid_decisions_settings_in_env(isolated_env, tmp_path, env, value, field):
+    isolated_env.setenv(env, value)
+    with pytest.raises(ValueError, match=rf"recall\.{field}"):
+        Config.load(tmp_path / "config.yaml")
+
+
 @pytest.mark.parametrize("value", ["", " \t"])
 def test_blank_arm_depth_env_leaves_config_unchanged(isolated_env, tmp_path, value):
     cfg_path = tmp_path / "config.yaml"

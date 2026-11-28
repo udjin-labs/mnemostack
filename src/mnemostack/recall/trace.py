@@ -23,11 +23,12 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 from ..observability import counter
+from .deadline import get_deadline, rerank_deadline
 
 if TYPE_CHECKING:
     from .deadline import Deadline
     from .recaller import RecallResult
-    from .reranker import Reranker
+    from .reranker import RecallReranker
 
 logger = logging.getLogger(__name__)
 
@@ -343,7 +344,7 @@ class RecallTrace:
 
 
 def apply_rerank_safe(
-    reranker: Reranker | None,
+    reranker: RecallReranker | None,
     query: str,
     results: list[RecallResult],
     trace: RecallTrace | None = None,
@@ -353,6 +354,7 @@ def apply_rerank_safe(
         if trace is not None:
             trace.mark("reranker:unavailable")
         return results
+    token = rerank_deadline.set(get_deadline(trace))
     try:
         out = reranker.rerank(query, results)
     except Exception as exc:  # noqa: BLE001 — fail-open by design
@@ -360,6 +362,8 @@ def apply_rerank_safe(
         if trace is not None:
             trace.mark("reranker:fallback")
         return results
+    finally:
+        rerank_deadline.reset(token)
     # Stateless fallback detection by identity — correct under concurrency (no
     # per-instance state). Only for rerankers that advertise the contract
     # (`fallback_keeps_input_object`): they return the exact input list object

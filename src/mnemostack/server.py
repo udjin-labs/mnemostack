@@ -47,12 +47,14 @@ from mnemostack import __version__
 from mnemostack.access import record_access
 from mnemostack.config import (
     AUTO_NATIVE_BM25,
+    DEFAULT_DECISIONS_MODEL,
     Config,
     llm_kwargs,
     provider_kwargs,
     quantization_kwargs,
     resolve_text_search_mode,
     validate_arm_depth,
+    validate_reranker_settings,
 )
 from mnemostack.embeddings import get_provider
 from mnemostack.embeddings.roles import EmbeddingSpaceError
@@ -118,7 +120,9 @@ from mnemostack.recall import (
     sum_tokens,
 )
 from mnemostack.recall.deadline import get_deadline
+from mnemostack.recall.decisions import build_decisions_reranker
 from mnemostack.recall.pipeline import FileStateStore, default_state_path
+from mnemostack.recall.reranker import RecallReranker
 from mnemostack.recall.retry import retry_weak_recall
 from mnemostack.remote_windows import member_retraction, source_retraction
 from mnemostack.vector import VectorStore
@@ -913,10 +917,13 @@ class ServerConfig:
     #: (ingest.remote_window_size). 1 = none.
     remote_window_size: int = 1
     arm_depth: int | None = None
+    reranker_backend: str = "llm"
+    decisions_model: str = DEFAULT_DECISIONS_MODEL
 
     def __post_init__(self) -> None:
         SecretPolicy(self.secret_policy)
         validate_arm_depth(self.arm_depth)
+        validate_reranker_settings(self.reranker_backend, self.decisions_model)
         if self.remote_window_size < 1:
             raise ValueError("remote_window_size must be >= 1")
         # A blank tenant is no tenant: "" would stamp writes with an empty
@@ -963,6 +970,8 @@ class ServerConfig:
             overall_deadline=cfg.recall.overall_deadline,
             arm_depth=cfg.recall.arm_depth,
             rerank_mode=cfg.recall.rerank_mode,
+            reranker_backend=cfg.recall.reranker_backend,
+            decisions_model=cfg.recall.decisions_model,
             token_budget=cfg.recall.token_budget,
             auto_record_ior=_env_bool("MNEMOSTACK_AUTO_RECORD_IOR"),
             record_access=_env_bool("MNEMOSTACK_RECORD_ACCESS"),
@@ -1152,6 +1161,9 @@ def _prometheus_dump(rec: InMemoryRecorder, include_tenant: bool = False) -> str
 
 def build_app(config: ServerConfig | None = None) -> FastAPI:
     cfg = config or ServerConfig.from_env()
+    reranker: RecallReranker | None = None
+    if cfg.reranker_backend == "decisions":
+        reranker = build_decisions_reranker(cfg.decisions_model, cfg.arm_depth)
     ingest_policy = SecretPolicy(cfg.secret_policy)
 
     # Install a process-wide in-memory recorder so /metrics has something
@@ -1473,38 +1485,36 @@ def build_app(config: ServerConfig | None = None) -> FastAPI:
         timestamp_format=cfg.timestamp_format,
     )
 
-    try:
-        llm = get_llm(
-            cfg.llm_name,
-            **llm_kwargs(
+    llm = None
+    answer_gen: AnswerGenerator | None = None
+    if reranker is None or cfg.llm_name.lower() != "none":
+        try:
+            llm = get_llm(
                 cfg.llm_name,
-                model=cfg.llm_model,
-                llm_host=cfg.llm_host,
-                embedding_ollama_host=cfg.ollama_host,
-                timeout=cfg.llm_timeout,
-            ),
-        )
-        answer_gen: AnswerGenerator | None = AnswerGenerator(
-            llm=llm,
-            recaller=recaller,
-            timestamp_key=cfg.timestamp_key,
-            timestamp_format=cfg.timestamp_format,
-            arm_depth=cfg.arm_depth,
-        )
-        reranker: Reranker | None = Reranker(
-            llm=llm,
-            max_items=20,
-            rerank_mode=cfg.rerank_mode,
-        )
-    except Exception as exc:  # pragma: no cover - missing provider key
-        log.warning("LLM init failed (%s); /answer and reranker disabled.", exc)
-        # Bound explicitly: the weak-recall retry reads `llm` from this
-        # scope, and get_llm raising here would otherwise leave the name
-        # unbound — a NameError inside the recall path, on a deployment
-        # whose only sin is having no LLM configured.
-        llm = None
-        answer_gen = None
-        reranker = None
+                **llm_kwargs(
+                    cfg.llm_name,
+                    model=cfg.llm_model,
+                    llm_host=cfg.llm_host,
+                    embedding_ollama_host=cfg.ollama_host,
+                    timeout=cfg.llm_timeout,
+                ),
+            )
+            answer_gen = AnswerGenerator(
+                llm=llm,
+                recaller=recaller,
+                timestamp_key=cfg.timestamp_key,
+                timestamp_format=cfg.timestamp_format,
+                arm_depth=cfg.arm_depth,
+            )
+            if reranker is None:
+                reranker = Reranker(llm=llm, max_items=20, rerank_mode=cfg.rerank_mode)
+        except Exception as exc:  # pragma: no cover - missing provider key
+            if cfg.reranker_backend == "llm":
+                log.warning("LLM init failed (%s); /answer and reranker disabled.", exc)
+            else:
+                log.warning("LLM init failed (%s); /answer disabled.", exc)
+            llm = None
+            answer_gen = None
 
     app = FastAPI(
         lifespan=lifespan,

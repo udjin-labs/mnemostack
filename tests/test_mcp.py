@@ -520,6 +520,33 @@ def test_mcp_answer_carries_degraded(monkeypatch):
     assert payload["notes"] == []  # both lists present on the answer payload too
 
 
+def test_mcp_answer_missing_llm_key_skips_decisions(monkeypatch):
+    import mnemostack.mcp.server as srv
+    from mnemostack.recall import decisions
+
+    get_llm = srv.get_llm
+    _patch_minimal(monkeypatch, srv, _OneHitRecaller)
+    monkeypatch.setattr(srv, "get_llm", get_llm)
+    monkeypatch.setenv("OPENAI_API_KEY", "fake-decisions-key")
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    opener = MagicMock()
+    opener.open.side_effect = RuntimeError("unexpected Decisions request")
+    monkeypatch.setattr(decisions, "_OPENER", opener)
+    mcp = build_server(
+        collection="test", embedding_provider="ollama",
+        llm_provider="gemini", reranker_backend="decisions",
+    )
+
+    result = asyncio.run(mcp.call_tool("mnemostack_answer", {"query": "q"}))
+
+    assert result.structured_content == {
+        "ok": False,
+        "query": "q",
+        "error": "GEMINI_API_KEY not set (env var or explicit api_key param)",
+    }
+    opener.open.assert_not_called()
+
+
 def test_main_state_path_defaults_to_none(monkeypatch):
     """`mnemostack-mcp` must not pin the legacy /tmp path: with the env var
     unset, build_server receives None and resolves default_state_path()."""
