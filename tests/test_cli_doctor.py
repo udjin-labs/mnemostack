@@ -10,11 +10,13 @@ from __future__ import annotations
 
 import argparse
 import json
+from unittest.mock import Mock
 
 import pytest
 
 import mnemostack.cli as cli
 from mnemostack.config import Config
+from mnemostack.recall import decisions
 
 
 class _FakeProvider:
@@ -143,6 +145,41 @@ def test_doctor_all_healthy(patched, capsys):
     assert rc == 0
     assert "doctor: healthy" in out
     assert "[OK" in out
+
+
+def test_doctor_missing_decisions_key_is_misconfig(patched, monkeypatch, capsys):
+    cfg = Config()
+    cfg.recall.reranker_backend = "decisions"
+    patched(cfg=cfg, provider=_FakeProvider(), qdrant_cls=_fake_qdrant_cls(), llm=_FakeLLM())
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    opener = Mock()
+    monkeypatch.setattr(decisions, "_OPENER", opener)
+
+    assert cli.cmd_doctor(_args()) == 2
+    out = capsys.readouterr().out
+    assert "[MISCONFIG] reranker: OPENAI_API_KEY is required for the Decisions reranker" in out
+    opener.open.assert_not_called()
+
+
+@pytest.mark.parametrize(("separator", "message"), [
+    ("\n", "must contain only printable ASCII characters"),
+    (" ", "must not contain internal whitespace"),
+])
+def test_doctor_invalid_decisions_key_is_misconfig(patched, monkeypatch, capsys, separator, message):
+    cfg = Config()
+    cfg.recall.reranker_backend = "decisions"
+    patched(cfg=cfg, provider=_FakeProvider(), qdrant_cls=_fake_qdrant_cls())
+    monkeypatch.setenv("OPENAI_API_KEY", f"fake-secret{separator}invalid-header")
+    opener = Mock()
+    monkeypatch.setattr(decisions, "_OPENER", opener)
+
+    assert cli.cmd_doctor(_args()) == 2
+    out = capsys.readouterr().out
+    reranker_check, = [line for line in out.splitlines() if "reranker:" in line]
+    assert reranker_check.strip() == f"[MISCONFIG] reranker: OPENAI_API_KEY {message}"
+    assert "fake-secret" not in out
+    assert "invalid-header" not in out
+    opener.open.assert_not_called()
 
 
 def _memory_counters(disk=1000, ram=100, cached=200, expected=300):

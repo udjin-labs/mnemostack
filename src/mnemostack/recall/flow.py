@@ -17,7 +17,7 @@ from .validity import filter_by_tenant
 if TYPE_CHECKING:
     from .pipeline import Pipeline
     from .recaller import Recaller, RecallResult
-    from .reranker import Reranker
+    from .reranker import RecallReranker
 
 
 def recall_flow(
@@ -26,7 +26,7 @@ def recall_flow(
     limit: int = 10,
     *,
     pipeline: Pipeline | None = None,
-    reranker: Reranker | None = None,
+    reranker: RecallReranker | None = None,
     filters: dict[str, object] | None = None,
     trace: RecallTrace | None = None,
     token_budget: int | None = None,
@@ -223,7 +223,7 @@ async def recall_flow_async(
     limit: int = 10,
     *,
     pipeline: Pipeline | None = None,
-    reranker: Reranker | None = None,
+    reranker: RecallReranker | None = None,
     filters: dict[str, object] | None = None,
     trace: RecallTrace | None = None,
     token_budget: int | None = None,

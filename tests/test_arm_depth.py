@@ -1,17 +1,26 @@
 """Exercise configured recall depth through the command and server entry points."""
 
 import asyncio
+import io
 import json
+import os
+import subprocess
+import sys
 from collections import Counter
+from email.message import Message
+from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
 from mnemostack import cli
 from mnemostack.llm.base import LLMResponse
 from mnemostack.recall import Recaller, RecallResult, RecallTrace
+from mnemostack.recall import decisions as decisions_api
 from mnemostack.recall.answer import AnswerGenerator
 from mnemostack.recall.flow import recall_flow
+from mnemostack.recall.pipeline import Pipeline
 from mnemostack.recall.retrievers import (
     BM25Retriever,
     QdrantNativeBM25Retriever,
@@ -39,7 +48,7 @@ class _Arm(Retriever):
                 payload={},
                 sources=[self.name],
             )
-            for i in range(min(limit, 100))
+            for i in range(limit)
         ]
 
 
@@ -51,6 +60,8 @@ def recall_setup(monkeypatch, tmp_path):
     monkeypatch.setenv("MNEMOSTACK_STATE_PATH", str(tmp_path / "state.json"))
     monkeypatch.setenv("MNEMOSTACK_MEMGRAPH_URI", "")
     monkeypatch.delenv("MNEMOSTACK_RECALL_ARM_DEPTH", raising=False)
+    monkeypatch.delenv("MNEMOSTACK_RERANKER_BACKEND", raising=False)
+    monkeypatch.delenv("MNEMOSTACK_DECISIONS_MODEL", raising=False)
     cli._payload_schema.cache_clear()
     cli._text_search_mode.cache_clear()
 
@@ -299,3 +310,263 @@ def test_cli_synthesis_dedupes_before_applying_fact_limit(monkeypatch, recall_se
     assert [fact["text"] for fact in output["facts"]] == [
         "The roof is red.", "The garden has a pond.",
     ]
+
+
+def _decisions_response(answers):
+    response = io.BytesIO(json.dumps({"answers": answers}).encode())
+    response.status = 200
+    response.headers = Message()
+    return response
+
+
+@pytest.fixture
+def decisions_request(monkeypatch, recall_setup):
+    monkeypatch.setenv("MNEMOSTACK_RERANKER_BACKEND", "decisions")
+    monkeypatch.setenv("MNEMOSTACK_DECISIONS_MODEL", "test-decisions-model")
+    monkeypatch.setenv("MNEMOSTACK_LLM_PROVIDER", "none")
+    monkeypatch.setenv("OPENAI_API_KEY", "fake-decisions-key")
+
+    def respond(request, *, timeout):
+        questions = json.loads(request.data)["questions"]
+        return _decisions_response([
+            {"name": question["name"], "type": "predicate", "probability": int(i == len(questions) - 1)}
+            for i, question in enumerate(questions)
+        ])
+
+    send = Mock(side_effect=respond)
+    monkeypatch.setattr(decisions_api, "_OPENER", SimpleNamespace(open=send))
+    return send
+
+
+@pytest.mark.parametrize("depth, expected", [(None, 20), (50, 50), (500, 400)])
+@pytest.mark.parametrize("surface", ["serve", "asgi", "mcp-serve", "mcp-module", "search"])
+def test_decisions_depth_by_surface(
+    monkeypatch, recall_setup, decisions_request, tmp_path, capsys, surface, depth, expected,
+):
+    patch_backends, _, reranked_counts = recall_setup
+    if depth is not None:
+        monkeypatch.setenv("MNEMOSTACK_RECALL_ARM_DEPTH", str(depth))
+    no_llm = Mock(side_effect=AssertionError("Unexpected LLM initialization"))
+    if surface in {"serve", "asgi"}:
+        pytest.importorskip("fastapi")
+        import uvicorn
+        from fastapi.testclient import TestClient
+
+        from mnemostack import server
+
+        patch_backends(server)
+        monkeypatch.setattr(server, "get_llm", no_llm)
+        if surface == "serve":
+            apps = []
+            monkeypatch.setattr(uvicorn, "run", lambda app, **kw: apps.append(app))
+            assert cli.main(["serve"]) == 0
+            app, = apps
+        else:
+            config = server.ServerConfig.from_env()
+            config.state_path = str(tmp_path / "state.json")
+            app = server.build_app(config)
+        response = TestClient(app).post("/recall", json={"query": "memory", "limit": 2})
+        assert response.status_code == 200, response.text
+        result = response.json()
+        assert "reranker:unavailable" not in result["degraded"]
+        hits = result["results"]
+    elif surface in {"mcp-serve", "mcp-module"}:
+        pytest.importorskip("fastmcp")
+        from mnemostack.mcp import server
+
+        patch_backends(server)
+        monkeypatch.setattr(server, "get_llm", no_llm)
+        apps = []
+        monkeypatch.setattr(server.FastMCP, "run", lambda self: apps.append(self))
+        if surface == "mcp-serve":
+            assert cli.main(["mcp-serve"]) == 0
+        else:
+            server.main()
+        mcp, = apps
+        result = asyncio.run(mcp.call_tool(
+            "mnemostack_search", {"query": "memory", "limit": 2},
+        )).structured_content
+        assert result["ok"]
+        assert "reranker:unavailable" not in result["degraded"]
+        hits = result["results"]
+    else:
+        patch_backends(cli)
+        monkeypatch.setattr(cli, "get_llm", no_llm)
+        assert cli.main(["search", "memory", "--limit", "2", "--require-rerank", "--json"]) == 0
+        hits = json.loads(capsys.readouterr().out)
+    no_llm.assert_not_called()
+    assert reranked_counts == []
+    assert decisions_request.call_count == 1
+    body = json.loads(decisions_request.call_args.args[0].data)
+    assert body["model"] == "test-decisions-model"
+    assert len(body["questions"]) == expected
+    assert hits[0]["text"] == body["input"].rsplit(f"\n\n[P{expected}]\n", 1)[1]
+
+
+def test_cli_answer_uses_decisions_for_reranking(
+    monkeypatch, recall_setup, decisions_request, capsys,
+):
+    patch_backends, _, reranked_counts = recall_setup
+    patch_backends(cli)
+    monkeypatch.setenv("MNEMOSTACK_LLM_PROVIDER", "gemini")
+    assert cli.main(["answer", "memory", "--limit", "2", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["answer"] == "A memory was found."
+    assert reranked_counts == []
+    assert decisions_request.call_count == 1
+
+
+def test_cli_answer_missing_llm_key_skips_decisions(monkeypatch, recall_setup, decisions_request):
+    get_llm = cli.get_llm
+    patch_backends, _, _ = recall_setup
+    patch_backends(cli)
+    monkeypatch.setattr(cli, "get_llm", get_llm)
+    monkeypatch.setenv("MNEMOSTACK_LLM_PROVIDER", "gemini")
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+
+    with pytest.raises(ValueError, match="GEMINI_API_KEY not set"):
+        cli.main(["answer", "memory", "--limit", "2"])
+    decisions_request.assert_not_called()
+
+
+def test_cli_answer_requires_default_reranker_with_missing_key(monkeypatch, recall_setup, capsys):
+    get_llm = cli.get_llm
+    patch_backends, _, _ = recall_setup
+    patch_backends(cli)
+    monkeypatch.setattr(cli, "get_llm", get_llm)
+    monkeypatch.setenv("MNEMOSTACK_LLM_PROVIDER", "gemini")
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+
+    with pytest.raises(SystemExit) as exc:
+        cli.main(["answer", "memory", "--require-rerank"])
+    assert exc.value.code == 2
+    assert capsys.readouterr().err == "error: --require-rerank: reranker unavailable\n"
+
+
+@pytest.mark.parametrize("surface", ["serve", "mcp-serve", "search", "answer"])
+def test_decisions_missing_key_at_cli_startup(
+    monkeypatch, decisions_request, capsys, surface,
+):
+    if surface == "serve":
+        pytest.importorskip("fastapi")
+    if surface == "mcp-serve":
+        pytest.importorskip("fastmcp")
+    monkeypatch.delenv("OPENAI_API_KEY")
+    args = ["memory"] if surface in {"search", "answer"} else []
+    assert cli.main([surface, *args]) == 2
+    assert "OPENAI_API_KEY is required for the Decisions reranker" in capsys.readouterr().err
+    decisions_request.assert_not_called()
+
+
+@pytest.mark.parametrize("command", ["search", "answer"])
+def test_cli_raw_works_without_decisions_key(
+    monkeypatch, recall_setup, decisions_request, capsys, command,
+):
+    patch_backends, _, reranked_counts = recall_setup
+    patch_backends(cli)
+    monkeypatch.delenv("OPENAI_API_KEY")
+    monkeypatch.setenv("MNEMOSTACK_LLM_PROVIDER", "gemini")
+
+    assert cli.main([command, "memory", "--raw", "--limit", "2", "--json"]) == 0
+    output = json.loads(capsys.readouterr().out)
+    if command == "search":
+        assert len(output) == 2
+    else:
+        assert output["answer"] == "A memory was found."
+    assert reranked_counts == []
+    decisions_request.assert_not_called()
+
+    with pytest.raises(SystemExit) as caught:
+        cli.main([command, "memory", "--raw", "--require-rerank"])
+    assert caught.value.code == 2
+    assert "--require-rerank cannot be combined with --raw" in capsys.readouterr().err
+
+
+def test_mcp_module_exits_cleanly_without_decisions_key(monkeypatch, decisions_request):
+    pytest.importorskip("fastmcp")
+    monkeypatch.delenv("OPENAI_API_KEY")
+    env = os.environ.copy()
+    src = Path(__file__).resolve().parents[1] / "src"
+    pythonpath = env.get("PYTHONPATH")
+    env["PYTHONPATH"] = f"{src}{os.pathsep}{pythonpath}" if pythonpath else str(src)
+    completed = subprocess.run(
+        [sys.executable, "-m", "mnemostack.mcp.server"],
+        capture_output=True, text=True, timeout=20, check=False,
+        env=env,
+    )
+    assert completed.returncode == 2, completed.stderr
+    assert completed.stderr.strip() == "error: OPENAI_API_KEY is required for the Decisions reranker"
+    assert completed.stdout == ""
+
+
+def test_mcp_explicit_reranker_overrides_decisions(monkeypatch, recall_setup, tmp_path):
+    pytest.importorskip("fastmcp")
+    from mnemostack.mcp import server
+
+    patch_backends, _, reranked_counts = recall_setup
+    patch_backends(server)
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    no_llm = Mock(side_effect=AssertionError("Unexpected LLM initialization"))
+    monkeypatch.setattr(server, "get_llm", no_llm)
+    explicit = Mock()
+    explicit.rerank.side_effect = lambda query, hits: hits[::-1]
+    mcp = server.build_server(
+        llm_provider="none", reranker_backend="decisions", reranker=explicit,
+        state_path=str(tmp_path / "state.json"),
+    )
+    result = asyncio.run(mcp.call_tool(
+        "mnemostack_search", {"query": "memory", "limit": 2},
+    )).structured_content
+    assert result["ok"], result
+    explicit.rerank.assert_called_once()
+    assert reranked_counts == []
+    no_llm.assert_not_called()
+
+
+@pytest.mark.parametrize("surface", ["http", "mcp"])
+@pytest.mark.parametrize("fault", ["timeout", "empty", "partial"])
+def test_decisions_failure_preserves_fused_order(
+    monkeypatch, recall_setup, decisions_request, tmp_path, caplog, surface, fault,
+):
+    patch_backends, _, _ = recall_setup
+    query = "private recall query"
+    sensitive = ("fake-decisions-key", query, "Memory 0 from vector")
+    if fault == "timeout":
+        decisions_request.side_effect = TimeoutError(" ".join(sensitive))
+        message = "Decisions request timed out"
+    else:
+        answers = [] if fault == "empty" else [
+            {"name": "p2", "type": "predicate", "probability": 1},
+        ]
+        decisions_request.side_effect = None
+        decisions_request.return_value = _decisions_response(answers)
+        message = "Decisions HTTP 200: malformed response"
+    kwargs = {"query": query, "limit": 2, "include_trace": True}
+    if surface == "http":
+        pytest.importorskip("fastapi")
+        from fastapi.testclient import TestClient
+
+        from mnemostack import server
+
+        patch_backends(server)
+        monkeypatch.setattr(server, "build_full_pipeline", lambda **kw: Pipeline([]))
+        config = server.ServerConfig.from_env()
+        config.state_path = str(tmp_path / "state.json")
+        response = TestClient(server.build_app(config)).post("/recall", json=kwargs)
+        assert response.status_code == 200, response.text
+        result = response.json()
+    else:
+        pytest.importorskip("fastmcp")
+        from mnemostack.mcp import server
+
+        patch_backends(server)
+        monkeypatch.setattr(server, "build_full_pipeline", lambda **kw: Pipeline([]))
+        mcp = server.build_server(llm_provider="none", reranker_backend="decisions")
+        result = asyncio.run(mcp.call_tool("mnemostack_search", kwargs)).structured_content
+        assert result["ok"]
+    assert [hit["id"] for hit in result["results"]] == [
+        row[0] for row in result["trace"]["fused"][:2]
+    ]
+    assert "reranker:fallback" in result["degraded"]
+    assert message in caplog.text
+    assert all(value not in caplog.text for value in sensitive)
+    assert decisions_request.call_count == 1

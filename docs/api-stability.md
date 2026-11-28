@@ -128,6 +128,9 @@ this is purely additive. See [Multi-tenancy & authentication](#multi-tenancy--au
 `llm.{provider,model}`,
 `graph.{uri,user,password,database,timeout}`,
 `recall.{bm25_paths,vector_floor,rerank_mode,token_budget,overall_deadline,arm_depth}`,
+`recall.reranker_backend` (`MNEMOSTACK_RERANKER_BACKEND`, `llm` by default or
+`decisions` to opt in),
+`recall.decisions_model` (`MNEMOSTACK_DECISIONS_MODEL`, default `gpt-6-luna`),
 `recall.{text_key,timestamp_key,timestamp_format}` (payload schema of the
 collection recall reads — mounts a pre-existing collection with its own field
 names / numeric epoch timestamps; `timestamp_format` ∈ `iso|epoch|epoch_ms`),
@@ -310,7 +313,7 @@ behave exactly as listed above.
 - **MCP embedding**: `mnemostack.mcp.build_server` — stable and callable
   positionally; new parameters are only ever appended at the tail (pinned by a
   signature test). The extension hooks `reranker=` (ready instance used as-is;
-  no answer LLM resolved for reranking) and `recall_middleware=` (wraps
+  takes precedence over `reranker_backend=`) and `recall_middleware=` (wraps
   `recall_flow` for search + top-level answer recall) are **build-time
   operator code — a trust boundary**: under auth, tenant confinement holds
   only for a middleware that forwards `tenant`/`trace` unchanged into the
@@ -415,8 +418,8 @@ behave exactly as listed above.
   `hub_degrees`; it does not run on CLI, HTTP or MCP paths. Use the `Recaller` / `recall_flow`
   entry points, which are stable, rather than assembling stages yourself.
 - **`HyDERetriever`** — exported but not wired into any serving surface.
-- **`ScoringReranker` / `RelevanceScorer`** — an alternate reranker path not used
-  by the CLI/server/MCP (which use `Reranker`).
+- **`ScoringReranker` / `RelevanceScorer`** — the scoring interface used by the
+  optional OpenAI Decisions reranker. See [deployment settings](deployment.md#openai-decisions-reranking).
 - **`synthesize` / `synthesize_async` / `SynthesisResult` / `SynthesisFact`** —
   the entity-synthesis API. Note `synthesize_async` is exported at the top level
   but not from `synthesis.__all__` (an asymmetry to be reconciled for 1.0).

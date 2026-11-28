@@ -10,6 +10,7 @@ from __future__ import annotations
 import logging
 import re
 from dataclasses import dataclass, replace
+from typing import Protocol
 
 from ..llm.base import LLMProvider
 from ..reranker_cache import RerankerCache
@@ -64,6 +65,12 @@ class RerankResult:
     result: RecallResult
     new_rank: int  # 0-indexed
     original_rank: int
+
+
+class RecallReranker(Protocol):
+    """Reranking interface shared by the serving surfaces."""
+
+    def rerank(self, query: str, results: list[RecallResult], /) -> list[RecallResult]: ...
 
 
 class Reranker:

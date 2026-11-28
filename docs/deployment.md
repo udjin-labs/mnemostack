@@ -735,6 +735,26 @@ depth for each variant and caps the merged pool at the flow's candidate window.
 Vector-floor and token-budget rules still apply. With the setting unset, regular
 recall uses 20 candidates per arm and CLI synthesis uses its fact limit.
 
+### OpenAI Decisions reranking
+
+Set `recall.reranker_backend: decisions` or
+`MNEMOSTACK_RERANKER_BACKEND=decisions` to opt in for HTTP, MCP, and CLI recall.
+The default backend is `llm`. Set `recall.decisions_model` or
+`MNEMOSTACK_DECISIONS_MODEL` to override the default model, `gpt-6-luna`.
+Set `OPENAI_API_KEY` in the process environment for Decisions reranking.
+Server startup fails if the key is missing. `search --raw` and
+`answer --raw` skip reranking. Decisions works with `llm.provider: none`
+for recall. Answer generation still requires an LLM provider.
+
+Decisions sends the query and the first 2,000 characters of each candidate
+to OpenAI. It scores up to the effective arm depth (20 by default, capped at
+400). A weak-recall retry and the recall performed by `mnemostack_answer`
+each make their own Decisions call when reranking candidates. OpenAI bills
+each call at about the price of its input tokens. Decisions kept updated
+facts in the correct order more often than the LLM reranker on the update
+cases measured. If the call fails, recall keeps the pre-rerank order and
+reports `reranker:fallback` in `degraded`.
+
 ### Lexical search beyond the in-process BM25
 
 The in-process lexical arm (BM25 over `bm25_paths`) holds its corpus

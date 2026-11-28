@@ -6,12 +6,16 @@ import math
 import time
 from collections.abc import Callable
 from concurrent.futures import Future, TimeoutError
+from contextvars import ContextVar
 from copy import deepcopy
 from dataclasses import replace
 from threading import Lock, Thread
 from typing import TypeVar, cast
 
 T = TypeVar("T")
+
+# Keep the deadline available to scorers without changing the reranker interface.
+rerank_deadline: ContextVar[Deadline | None] = ContextVar("rerank_deadline", default=None)
 
 MAX_ABANDONED_WORKERS = 64
 _worker_lock = Lock()
