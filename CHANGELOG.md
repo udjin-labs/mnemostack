@@ -6,6 +6,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [3.5.0] - 2026-11-28
+
 ### Added
 - Add `recall.arm_depth` and `MNEMOSTACK_RECALL_ARM_DEPTH` to tune how many
   candidates each retrieval arm contributes to HTTP, MCP, and CLI recall.
