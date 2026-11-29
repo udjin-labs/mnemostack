@@ -6,6 +6,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [3.6.0] - 2026-11-29
+
 ### Added
 - Add opt-in OpenAI Decisions reranking to HTTP, MCP, and CLI recall.
   Set `recall.reranker_backend: decisions` and supply `OPENAI_API_KEY`.
