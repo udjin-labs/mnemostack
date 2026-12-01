@@ -163,8 +163,10 @@ If something fails:
   failed, every successful pilot request reported its token usage, and the
   projected total is within the cap. If token usage is missing, running the
   pilot again does not help.
-- Exit code 3 means that the cap stopped the run. If questions still have
-  attempts left, there is no score.
+- Exit code 3 means that the script stopped to protect the cap: a request could
+  go above it, the cap was already reached, or a request cost more than its
+  reserved amount. If the total is still below the cap, you can run the same mode
+  again. While questions have attempts left, there is no score.
 - Run `--mode cleanup` when you stop for any reason. Do not delete
   `collections.json` before that, because it names the collections to delete.
 
