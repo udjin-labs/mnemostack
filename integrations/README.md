@@ -91,6 +91,7 @@ Tools are prefixed with `mnemostack_` in the wire protocol:
 - `graph_invalidate` closes matching open facts when the graph is configured.
 
 Adding the same triple again without `valid_until` makes it current again.
+In `keep` mode, also set `restore: true`.
 
 `search` and `answer` accept `limit` and `token_budget` to bound output size;
 `search` returns full result text and neither tool accepts `tier`.

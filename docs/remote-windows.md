@@ -72,9 +72,9 @@ member, plus `window_start_ts` / `window_end_ts`.
   chunks it deletes too.
 - Window chunks are derived data. They are deleted, not retracted, so recall
   with `include_invalidated` or `as_of` returns a retracted memory without its
-  windows. Writing the retracted memory again builds them again, unless the
-  retraction set a `valid_until`: that bound stays, and it keeps the memory
-  out of windows.
+  windows. Writing the same memory again rebuilds its windows if it reactivates.
+  In `keep` mode, also set `restore: true`. A `valid_until` set by the
+  retraction still keeps the memory out of windows.
 - A source that holds window chunks written by `mnemostack index` or
   `Ingestor` is left to that writer: the service builds no windows there,
   removes the ones it built there before, and

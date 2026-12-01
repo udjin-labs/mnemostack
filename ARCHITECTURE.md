@@ -134,7 +134,8 @@ Expose mnemostack tools over Model Context Protocol so LLM clients (Claude Deskt
 - `mnemostack_graph_invalidate(subject, predicate, obj, valid_until)` closes open graph facts *(only registered when the graph is configured)*.
 
 `POST /triples/invalidate` exposes the same operation over HTTP. Adding the
-same triple again without `valid_until` makes it current again.
+same triple again without `valid_until` makes it current again. In `keep`
+mode, also set `restore: true`.
 
 Tool signatures above are abbreviated; optional arguments and auth requirements
 are defined by the server schema. Graph tools are conditional. MCP is one

@@ -27,7 +27,7 @@ Tools exposed:
     - mnemostack_graph_invalidate closes matching open graph facts
 
 Graph tools require a configured graph. Adding the same triple again without
-valid_until makes it current again.
+valid_until makes it current again. In keep mode, also set restore=true.
 """
 
 from typing import TYPE_CHECKING

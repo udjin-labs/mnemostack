@@ -124,8 +124,9 @@ class GraphStore:
         properties: dict[str, Any] | None = None,
         *,
         tenant: str | None = None,
+        keep_closed: bool = False,
         _session: Any = None,
-    ) -> None:
+    ) -> bool | None:
         """Add a temporal fact. Nodes are created on demand.
 
         With ``tenant`` set, the ``tenant`` property is folded into the node
@@ -134,6 +135,10 @@ class GraphStore:
         scoped read (``tenant=`` on the query side) can never reach another
         tenant's node. With ``tenant=None`` the legacy single-tenant ownership
         rules are preserved.
+
+        With ``keep_closed``, existing edges with an end time stay unchanged.
+        In that mode, returns whether at least one writable edge was kept
+        closed. Otherwise returns ``None``.
         """
         props = {
             "valid_from": _to_iso(valid_from),
@@ -176,6 +181,16 @@ class GraphStore:
             edge_set = (
                 "FOREACH (_ IN CASE WHEN r.tenant IS NULL THEN [1] ELSE [] END | SET r += $props)"
             )
+        if keep_closed:
+            owned = "r.tenant IS NULL AND " if tenant is None else ""
+            edge_set = (
+                f"WITH DISTINCT r, CASE WHEN {owned}"
+                "r.valid_until IS NOT NULL AND r.valid_until <> 'current' "
+                "THEN true ELSE false END AS kept_closed "
+                f"FOREACH (_ IN CASE WHEN {owned}NOT kept_closed "
+                "THEN [1] ELSE [] END | SET r += $props) "
+                "RETURN count(CASE WHEN kept_closed THEN 1 ELSE null END) > 0 AS kept_closed"
+            )
         query = (
             f"MERGE (s:{s_label} {{name: $subject{tk}}}) "
             f"MERGE (o:{o_label} {{name: $obj{tk}}}) "
@@ -189,28 +204,45 @@ class GraphStore:
         # at execution or commit time is swallowed when the session closes,
         # and the caller reports a triple that was not stored.
         if _session is not None:
-            _session.run(query, **params).consume()
+            result = _session.run(query, **params)
+            record = result.single() if keep_closed else None
+            result.consume()
         else:
             with self.driver.session(database=self.database) as session:
                 result = session.run(query, **params)
+                record = result.single() if keep_closed else None
                 # A stand-in driver without result objects has nothing to wait for.
                 consume = getattr(result, "consume", None)
                 if consume is not None:
                     consume()
+        if keep_closed:
+            return record is not None and bool(record["kept_closed"])
+        return None
 
-    def add_triples(self, triples: list[dict[str, Any]]) -> list[Exception | None]:
-        """Write independently committed facts through one request session."""
+    def add_triples(
+        self, triples: list[dict[str, Any]], *, kept_closed: list[bool] | None = None
+    ) -> list[Exception | None]:
+        """Write independently committed facts through one request session.
+
+        Append per-triple keep results to ``kept_closed`` when supplied.
+        """
         results: list[Exception | None] = []
         try:
             with self.driver.session(database=self.database) as session:
                 for triple in triples:
+                    kept: bool | None = False
                     try:
-                        self.add_triple(**triple, _session=session)
+                        kept = self.add_triple(**triple, _session=session)
                         results.append(None)
                     except Exception as exc:
                         results.append(exc)
+                    if kept_closed is not None:
+                        kept_closed.append(bool(kept))
         except Exception as exc:
-            results.extend([exc] * (len(triples) - len(results)))
+            remaining = len(triples) - len(results)
+            results.extend([exc] * remaining)
+            if kept_closed is not None:
+                kept_closed.extend([False] * remaining)
         return results
 
     #: Label-property indexes used by the MERGE of triples and file links.

@@ -6,6 +6,8 @@ test_mcp.py; both surfaces share the same validator/ingest path pinned here.
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
+
 import pytest
 
 pytest.importorskip("fastapi")
@@ -348,9 +350,8 @@ def _ingest_app(monkeypatch, tmp_path, *, auth=True, quotas=None, cfg_extra=None
     cfg = ServerConfig(
         provider_name="fake",
         llm_name="fake",
-        graph_uri=None,
         **cfg_kw,
-        **(cfg_extra or {}),
+        **{"graph_uri": None, **(cfg_extra or {})},
     )
     app = build_app(cfg)
     return app, store, emb, keys
@@ -481,14 +482,17 @@ def test_triples_503_without_a_graph(monkeypatch, tmp_path):
 
 
 class _BatchGraph:
-    def add_triples(self, triples):
+    def add_triples(self, triples, *, kept_closed=None):
         errors = []
         for triple in triples:
+            kept = False
             try:
-                self.add_triple(**triple)
+                kept = bool(self.add_triple(**triple))
                 errors.append(None)
             except Exception as exc:
                 errors.append(exc)
+            if kept_closed is not None:
+                kept_closed.append(kept)
         return errors
 
 
@@ -1186,26 +1190,139 @@ def test_int64_bounds_are_asymmetric():
 
 
 def test_re_remembering_an_invalidated_memory_reactivates_it():
-    """Codex-R9: invalidate -> remember of the same fact must make it
-    recallable again (marker cleared, no re-embedding), reported stored —
-    a hidden 'duplicate' would claim success while recall stays empty."""
     emb, store = _CountingEmbedding(), _mem_store()
+    item = IngestItem(text="the sky is green", source="chat")
     (first,) = ingest_remote_items(
-        emb, store, [IngestItem(text="the sky is green", source="chat")], tenant="a"
+        emb, store, [item], tenant="a"
     )
-    assert first.status == "stored"
-    store.invalidate([first.id], tenant="a")
-    point = store.client.retrieve(store.collection, ids=[first.id], with_payload=True)[0]
-    assert point.payload.get("invalidated_at")  # retracted
-    embedded_before = len(emb.embedded)
+    assert (first.status, first.retraction) == ("stored", None)
+    previous_reactivation = None
+    for marker in ("2026-01-01T01:02:03Z", "2026-02-01T01:02:03+01:00"):
+        store.invalidate([first.id], tenant="a", invalidated_at=marker)
+        before = datetime.now(timezone.utc)
+        again, repeat = ingest_remote_items(emb, store, [item, item], tenant="a")
+        assert (again.status, again.retraction) == ("stored", "reactivated")
+        assert (repeat.status, repeat.retraction) == ("duplicate", "reactivated")
+        point = store.client.retrieve(store.collection, ids=[first.id], with_payload=True)[0]
+        assert "invalidated_at" not in point.payload
+        assert point.payload["_last_invalidated_at"] == marker
+        reactivated_at = datetime.fromisoformat(point.payload["_reactivated_at"])
+        assert reactivated_at.tzinfo == timezone.utc
+        assert before <= reactivated_at <= datetime.now(timezone.utc)
+        if previous_reactivation is not None:
+            assert reactivated_at > previous_reactivation
+        previous_reactivation = reactivated_at
+    assert emb.embedded == [item.text]
 
-    (again,) = ingest_remote_items(
-        emb, store, [IngestItem(text="the sky is green", source="chat")], tenant="a"
+
+def test_keep_leaves_retracted_memory_hidden_and_supports_restore():
+    emb, store = _CountingEmbedding(), _mem_store()
+    item = IngestItem(text="retracted fact", source="chat", offset=1)
+    (first,) = ingest_remote_items(emb, store, [item], tenant="a")
+    store.invalidate([first.id], tenant="a")
+    before = store.client.retrieve(store.collection, ids=[first.id], with_vectors=True)
+    kept = ingest_remote_items(
+        emb, store, [item, item], tenant="a", on_retracted="keep", window_size=2,
     )
-    assert again.status == "stored"  # reactivated, not a hidden duplicate
-    assert len(emb.embedded) == embedded_before  # zero re-embedding
-    point = store.client.retrieve(store.collection, ids=[first.id], with_payload=True)[0]
-    assert "invalidated_at" not in (point.payload or {})  # recallable again
+    assert [(r.status, r.retraction, r.embed_attempted) for r in kept] == [
+        ("duplicate", "kept", False), ("duplicate", "kept", False),
+    ]
+    assert store.client.retrieve(store.collection, ids=[first.id], with_vectors=True) == before
+    assert not store.search([0.1, 0.2, 0.3], tenant="a", hide_invalidated=True)
+    assert emb.embedded == [item.text]
+
+    (restored,) = ingest_remote_items(
+        emb, store, [item], tenant="a", on_retracted="keep", restore=True,
+    )
+    assert (restored.status, restored.retraction) == ("stored", "reactivated")
+    assert [hit.id for hit in store.search(
+        [0.1, 0.2, 0.3], tenant="a", hide_invalidated=True
+    )] == [first.id]
+    assert emb.embedded == [item.text]
+
+
+def test_keep_with_mixed_items_and_tenants():
+    emb, store = _CountingEmbedding(), _mem_store()
+    stale = IngestItem(text="retracted", source="chat", offset=0)
+    live = IngestItem(text="current", source="chat", offset=1)
+    new = IngestItem(text="new", source="chat", offset=2)
+    first, _ = ingest_remote_items(emb, store, [stale, live], tenant="a")
+    store.invalidate([first.id], tenant="a")
+    results = ingest_remote_items(emb, store, [stale, live, new], tenant="a", on_retracted="keep")
+    assert [(r.status, r.retraction, r.embed_attempted) for r in results] == [
+        ("duplicate", "kept", False), ("duplicate", None, False), ("stored", None, True),
+    ]
+    (other,) = ingest_remote_items(emb, store, [stale], tenant="b", on_retracted="keep")
+    assert other.id != first.id
+    assert (other.status, other.retraction, other.embed_attempted) == ("stored", None, True)
+
+
+def test_restored_memory_builds_window_without_retraction_keys():
+    emb, store = _CountingEmbedding(), _mem_store()
+    item = IngestItem(text="first message", source="chat", offset=0)
+    neighbour = IngestItem(text="second message", source="chat", offset=1)
+    first, second = ingest_remote_items(emb, store, [item, neighbour])
+    store.invalidate([first.id])
+    results = ingest_remote_items(
+        emb, store, [item], window_size=2, on_retracted="keep", restore=True,
+    )
+    assert results.windows.complete and results.windows.created == 1
+    points, _ = store.client.scroll(store.collection, with_payload=True)
+    (window,) = [p.payload for p in points if "_window_members" in p.payload]
+    assert window["_window_members"] == [first.id, second.id]
+    assert "_last_invalidated_at" not in window and "_reactivated_at" not in window
+
+
+def test_http_keep_and_restore_memories(monkeypatch, tmp_path):
+    app, store, emb, keys = _ingest_app(
+        monkeypatch, tmp_path, cfg_extra={"on_retracted": "keep", "secret_policy": "block"},
+    )
+    client = TestClient(app)
+    headers = {"X-API-Key": keys["write"]}
+    body = {"items": [{"text": "our deploy day is Tuesday", "source": "chat"}]}
+    first = client.post("/memories", json=body, headers=headers)
+    assert first.status_code == 200
+    result = first.json()["results"][0]
+    assert result["retraction"] is None
+    store.invalidate([result["id"]], tenant="alpha")
+
+    for payload, count, status, retraction in (
+        (body, "duplicates", "duplicate", "kept"),
+        ({**body, "restore": True}, "stored", "stored", "reactivated"),
+    ):
+        response = client.post("/memories", json=payload, headers=headers)
+        assert response.status_code == 200
+        data = response.json()
+        assert data[count] == 1
+        result = data["results"][0]
+        assert (result["status"], result["retraction"]) == (status, retraction)
+    assert len(emb.embedded) == 1
+
+
+def test_http_keep_and_restore_triples(monkeypatch, tmp_path):
+    calls = []
+
+    class _Graph(_BatchGraph):
+        def add_triple(self, **kwargs):
+            calls.append(kwargs)
+            return kwargs["keep_closed"]
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr("mnemostack.graph.factory.make_graph_store", lambda *a, **kw: _Graph())
+    app, _, _, keys = _ingest_app(monkeypatch, tmp_path, cfg_extra={
+        "graph_uri": "bolt://graph.invalid:7687", "on_retracted": "keep", "secret_policy": "block",
+    })
+    client = TestClient(app)
+    body = {"triples": [{"subject": "alice", "predicate": "KNOWS", "object": "bob"}]}
+    for payload, kept in ((body, True), ({**body, "restore": True}, False)):
+        response = client.post("/triples", json=payload, headers={"X-API-Key": keys["write"]})
+        assert response.status_code == 200
+        data = response.json()
+        assert (data["added"], data["failed"]) == (1, 0)
+        assert data["results"] == [{"status": "added", "error": None, "kept_closed": kept}]
+    assert [call["keep_closed"] for call in calls] == [True, False]
 
 
 def test_current_duplicates_still_skip_the_reactivation_patch():

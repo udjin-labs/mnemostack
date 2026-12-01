@@ -128,6 +128,8 @@ this is purely additive. See [Multi-tenancy & authentication](#multi-tenancy--au
 `vector.{host,collection,chunk_size,window_size,health_timeout}`,
 `llm.{provider,model}`,
 `graph.{uri,user,password,database,timeout}`,
+`ingest.on_retracted` (`MNEMOSTACK_ON_RETRACTED`, `reactivate` by default or
+`keep` to preserve retractions on HTTP and MCP writes),
 `recall.{bm25_paths,vector_floor,rerank_mode,token_budget,overall_deadline,arm_depth}`,
 `recall.reranker_backend` (`MNEMOSTACK_RERANKER_BACKEND`, `llm` by default or
 `decisions` to opt in),
@@ -272,10 +274,19 @@ answer, and invalidate. The graph is **tenant-scoped** (see
 pipeline keeps its graph-resurrection stage confined to the caller's tenant.
 `mnemostack_graph_query` reads from that tenant. `mnemostack_graph_add_triple`
 stamps new facts with it and `mnemostack_graph_invalidate` closes matching open
-facts in it. Both graph write tools require `write`. Adding the same triple
-again without `valid_until` makes it current again.
+facts in it. Both graph write tools require `write`. To make the same triple
+current again, add it without `valid_until`, using `restore: true` in `keep` mode.
 `mnemostack_health` requires `read` and reports point counts for the key's tenant.
 Without `--auth` the tools behave exactly as listed above.
+
+**HTTP and MCP write options.** `POST /memories`, `POST /triples`,
+`mnemostack_remember` and `mnemostack_graph_add_triple` accept a call-level
+`restore` boolean (default `false`). It overrides `ingest.on_retracted: keep`.
+File indexing and SDK writes are outside this setting. Memory results add
+`retraction` (`null`, `"reactivated"` or `"kept"`) and graph write results add
+`kept_closed` (boolean). Status values and counts keep their existing meanings.
+See [re-sending retracted items](deployment.md#re-sending-retracted-items) for
+the matching rules, including graph facts with planned end times.
 
 ## Python library
 
@@ -520,6 +531,9 @@ Covered in detail in [migration notes](migration-0.8-to-1.0.md). Summary:
 - 🟢 **Stable payload keys**: `text`, `source`, `offset`, `timestamp`,
   `indexed_at`, `index_root`, `invalidated_at`, `valid_from`, `valid_until`,
   `tags`. Frontmatter keys from markdown are your own namespace.
+- **Server-owned reactivation keys**. `_last_invalidated_at` stores the
+  latest removed `invalidated_at` value. `_reactivated_at` stores the latest
+  reactivation time in UTC ISO-8601. Reactivation preserves `valid_until`.
 - 🟢 **`tenant_id`** — the multi-tenant partition key. It is **server-owned**:
   set only when a write passes `tenant=`, and the client can never assert or
   change it — a caller `tenant_id` in an `upsert` is overridden (or rejected with
@@ -528,7 +542,7 @@ Covered in detail in [migration notes](migration-0.8-to-1.0.md). Summary:
   Absent on single-tenant collections; back-fillable via `VectorStore.stamp_tenant`.
 - 🟡 The sliding-window keys (`chunk_window`, `chunk_kind`,
   `chunk_start_offset`, `chunk_end_offset`) and `heading_path`.
-- 🔴 Ownership records (`_enrich_keys`, `_md_keys`) and `_`-prefixed keys.
+- 🔴 Ownership records (`_enrich_keys`, `_md_keys`) and other `_`-prefixed keys.
 - **Graph schema**: `:Entity` / `:File` node labels, `LINKS_TO` edges, and the
   `valid_until = 'current'` open-ended marker are 🟢 stable contracts. Note two
   `:File` shapes: markdown **link** nodes are keyed by `(name, index_root)` (stable

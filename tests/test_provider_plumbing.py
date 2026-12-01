@@ -273,8 +273,9 @@ def test_new_knobs_stay_at_the_positional_tail():
     pytest.importorskip("fastmcp")
     from mnemostack.mcp import build_server
 
-    params = list(inspect.signature(build_server).parameters)
-    assert params[-20:] == [
+    parameters = inspect.signature(build_server).parameters
+    assert parameters["on_retracted"].kind is inspect.Parameter.KEYWORD_ONLY
+    assert list(parameters)[-21:] == [
         "ollama_host",
         "embedding_timeout",
         "reranker",
@@ -295,6 +296,7 @@ def test_new_knobs_stay_at_the_positional_tail():
         "arm_depth",
         "reranker_backend",
         "decisions_model",
+        "on_retracted",
     ]
 
 

@@ -668,6 +668,23 @@ def test_stale_window_from_an_interleaved_writer_is_removed_by_the_next_call():
     assert all("message 0" not in h.payload["text"] for h in _windows(store))
 
 
+def test_stale_window_is_removed_when_the_next_call_keeps_the_retracted_memory():
+    store, emb = _mem_store(), _CountingEmbedding()
+    items = _items(n=3)
+    results = _write(store, emb, items, size=3)
+    pid = results[0].id
+    store.invalidate([pid])
+    (stale,) = _windows(store)
+    assert items[0].text in stale.payload["text"]
+
+    (outcome,) = _write(store, emb, [items[0]], size=3, on_retracted="keep")
+
+    assert outcome.status == "duplicate"
+    assert outcome.retraction == "kept"
+    assert store.retrieve_payload(pid)["invalidated_at"]
+    assert all(items[0].text not in hit.payload["text"] for hit in _windows(store))
+
+
 def test_mcp_remember_and_invalidate_follow_the_same_rules(monkeypatch):
     pytest.importorskip("fastmcp")
     import asyncio

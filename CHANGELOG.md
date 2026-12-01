@@ -10,6 +10,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Retract one graph triple per call with `POST /triples/invalidate` or
   `mnemostack_graph_invalidate`.
 - `mnemostack doctor` warns when file-backed BM25 can return retracted text.
+- Add `ingest.on_retracted` and a per-call `restore` option for HTTP and MCP
+  writes. Results report whether a memory was reactivated or kept retracted,
+  or a graph fact was kept closed.
 - Document Decisions reranking with `recall.arm_depth: 50` as an option for
   better answers, with the evidence and its limits.
   `benchmarks/locomo-answers/` has the paired LoCoMo test.

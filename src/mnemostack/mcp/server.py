@@ -34,6 +34,7 @@ from ..config import (
     provider_kwargs,
     quantization_kwargs,
     validate_arm_depth,
+    validate_on_retracted,
     validate_reranker_settings,
 )
 from ..embeddings import get_provider
@@ -187,6 +188,8 @@ def build_server(
     arm_depth: int | None = None,
     reranker_backend: str = "llm",
     decisions_model: str = DEFAULT_DECISIONS_MODEL,
+    *,
+    on_retracted: str = "reactivate",
 ) -> Any:
     """Build and return a configured FastMCP server.
 
@@ -213,6 +216,7 @@ def build_server(
         arm_depth: candidates per retrieval arm; None keeps the default depth
         reranker_backend: built-in reranker to use, either "llm" or "decisions"
         decisions_model: model to use with the OpenAI Decisions API
+        on_retracted: how writes handle matching retracted memories and closed graph facts
         reranker: a ready reranker instance used as-is (any object with
             ``rerank(query, results)``). When provided, the server does NOT
             resolve an answer LLM for reranking purposes, so a scoring
@@ -254,6 +258,7 @@ def build_server(
     from ..ingest_policy import IngestPolicyError, SecretPolicy
 
     ingest_policy = SecretPolicy(secret_policy)
+    validate_on_retracted(on_retracted)
     validate_arm_depth(arm_depth)
     if reranker is None:
         validate_reranker_settings(reranker_backend, decisions_model)
@@ -1086,8 +1091,8 @@ def build_server(
             Field(
                 description=(
                     "Logical origin (e.g. 'chat/2026-08-19'). With `offset` it "
-                    "forms the deterministic id: re-sending the same content "
-                    "is a no-cost duplicate, never a second copy."
+                    "forms the deterministic id. Re-sending the same content "
+                    "reuses the stored vector."
                 )
             ),
         ] = "",
@@ -1132,6 +1137,9 @@ def build_server(
                 )
             ),
         ] = False,
+        restore: Annotated[
+            bool, Field(description="Reactivate matching retracted memories in keep mode.")
+        ] = False,
     ) -> dict:
         """Store a memory for the caller's tenant (the write counterpart of
         mnemostack_search).
@@ -1139,8 +1147,8 @@ def build_server(
         A write tool: requires the `write` scope, embeds server-side, and
         stamps the process key's tenant so the memory lands in — and is
         recallable from — exactly this tenant's scope. Ids are deterministic
-        from (source, offset, text): retries and repeated content return
-        `duplicate` without a second embedding call. Long documents pass
+        from (source, offset, text). Re-sent content reuses the stored vector.
+        Long documents pass
         `chunk=true` and yield one result per chunk. Use
         mnemostack_invalidate to retract a stored memory.
         """
@@ -1217,6 +1225,8 @@ def build_server(
                     timestamp_format=timestamp_format,
                     secret_policy=secret_policy,
                     window_size=remote_window_size,
+                    on_retracted=on_retracted,
+                    restore=restore,
                 )
             except IngestPolicyError as e:
                 return {"ok": False, "error": _error_text(e, transport), "error_kind": "ingest_policy"}
@@ -1236,7 +1246,8 @@ def build_server(
             out: dict[str, Any] = {
                 "ok": True,
                 "results": [
-                    {"id": r.id, "status": r.status, "offset": it.offset}
+                    {"id": r.id, "status": r.status, "offset": it.offset,
+                     "retraction": r.retraction}
                     for r, it in zip(results, flat_items, strict=True)
                 ],
                 "stored": sum(r.status == "stored" for r in results),
@@ -1405,6 +1416,9 @@ def build_server(
             obj: str,
             valid_from: str | None = None,
             valid_until: str | None = None,
+            restore: Annotated[
+                bool, Field(description="Allow changing a closed graph fact in keep mode.")
+            ] = False,
         ) -> dict:
             """Add a temporal fact (subject, predicate, object) to the graph.
 
@@ -1442,17 +1456,21 @@ def build_server(
                     database=graph_database,
                 )
                 try:
-                    gs.add_triple(
+                    kept_closed = gs.add_triple(
                         subject=subject,
                         predicate=predicate,
                         obj=obj,
                         valid_from=valid_from,
                         valid_until=valid_until,
                         tenant=tenant,
+                        keep_closed=on_retracted == "keep" and not restore,
                     )
                 finally:
                     gs.close()
-                return {"ok": True, "subject": subject, "predicate": predicate, "obj": obj}
+                return {
+                    "ok": True, "subject": subject, "predicate": predicate, "obj": obj,
+                    "kept_closed": bool(kept_closed),
+                }
             except Exception as e:  # noqa: BLE001
                 # error_kind on every failure shape, mirroring remember.
                 return {"ok": False, "error": _error_text(e, transport), "error_kind": "error"}
@@ -1467,7 +1485,8 @@ def build_server(
             """Retract one graph triple by closing matching open facts.
 
             valid_until is an ISO-8601 end time and defaults to now in UTC.
-            Adding the same triple again without valid_until makes it current again.
+            Adding the same triple again without valid_until makes it current
+            again. In keep mode, also set restore=true.
             """
             try:
                 try:
@@ -1555,6 +1574,7 @@ def main() -> None:
         MNEMOSTACK_LLM              (default: gemini)
         MNEMOSTACK_LLM_MODEL        (default: provider default)
         MNEMOSTACK_QDRANT_HOST      (default: http://localhost:6333)
+        MNEMOSTACK_ON_RETRACTED     (default: reactivate)
         MNEMOSTACK_MEMGRAPH_URI     (default: none — graph tools disabled)
         MNEMOSTACK_GRAPH_TIMEOUT    (default: 5.0)
         MNEMOSTACK_BM25_PATHS       (default: none, os.pathsep-separated paths)
@@ -1610,6 +1630,7 @@ def main() -> None:
             timestamp_format=cfg.recall.timestamp_format,
             secret_policy=cfg.ingest.secret_policy,
             remote_window_size=cfg.ingest.remote_window_size,
+            on_retracted=cfg.ingest.on_retracted,
             text_search=cfg.recall.text_search,
             resolve_roots=[
                 p for p in os.environ.get("MNEMOSTACK_RESOLVE_ROOTS", "").split(os.pathsep) if p

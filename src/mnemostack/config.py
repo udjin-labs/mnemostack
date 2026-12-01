@@ -375,6 +375,13 @@ class IngestConfig:
     # indexing) so that enabling windows there does not multiply the storage
     # of API writes.
     remote_window_size: int = 1
+    on_retracted: str = "reactivate"
+
+
+def validate_on_retracted(value: str) -> None:
+    allowed = ("reactivate", "keep")
+    if value not in allowed:
+        raise ValueError(f"ingest.on_retracted must be one of {allowed}, got {value!r}")
 
 
 @dataclass
@@ -461,6 +468,7 @@ class Config:
         from .ingest_policy import SecretPolicy
 
         SecretPolicy(cfg.ingest.secret_policy)
+        validate_on_retracted(cfg.ingest.on_retracted)
         size = cfg.ingest.remote_window_size
         if not isinstance(size, int) or isinstance(size, bool) or size < 1:
             raise ValueError("ingest.remote_window_size must be an integer >= 1")
@@ -619,6 +627,7 @@ def _apply_env_overrides(cfg: Config) -> Config:
         MNEMOSTACK_TEXT_SEARCH      (auto | off | bm25 | native_bm25 | sparse)
         MNEMOSTACK_SECRET_POLICY    (off | block; ingest secret-format checks)
         MNEMOSTACK_REMOTE_WINDOW_SIZE (window chunks for API-written memories; 1 = none)
+        MNEMOSTACK_ON_RETRACTED      (reactivate | keep)
         MNEMOSTACK_QDRANT_HOST  (alias for VECTOR_HOST)
         MNEMOSTACK_COLLECTION   (alias for VECTOR_COLLECTION)
         MNEMOSTACK_MEMGRAPH_URI (alias for GRAPH_URI)
@@ -626,6 +635,8 @@ def _apply_env_overrides(cfg: Config) -> Config:
     env = os.environ
     if "MNEMOSTACK_SECRET_POLICY" in env:
         cfg.ingest.secret_policy = env["MNEMOSTACK_SECRET_POLICY"]
+    if "MNEMOSTACK_ON_RETRACTED" in env:
+        cfg.ingest.on_retracted = env["MNEMOSTACK_ON_RETRACTED"]
     if "MNEMOSTACK_REMOTE_WINDOW_SIZE" in env:
         try:
             cfg.ingest.remote_window_size = int(env["MNEMOSTACK_REMOTE_WINDOW_SIZE"])
@@ -810,6 +821,7 @@ llm:
 ingest:
   secret_policy: "off"     # opt-in format checks before ingest: off | block
   remote_window_size: 1    # window chunks for memories written through the API; 1 = none
+  on_retracted: reactivate # re-sent retracted items in HTTP and MCP: reactivate | keep
 
 graph:
   uri: null               # e.g. bolt://localhost:7687 to enable graph
