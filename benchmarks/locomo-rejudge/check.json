@@ -1,0 +1,26 @@
+{
+  "settings_hash": "6cf00de60611e30fddf8dd3c010559804058d87307ca1ed832ba121a1bce8cc8",
+  "jobs": 42,
+  "attempted": 42,
+  "attempts": 42,
+  "valid": 42,
+  "agreement": 39,
+  "agreement_by_expected": {
+    "true": {
+      "agreed": 18,
+      "total": 21
+    },
+    "false": {
+      "agreed": 21,
+      "total": 21
+    }
+  },
+  "failures_by_code": {},
+  "requests_without_usage": 0,
+  "seconds": 108.93877742323093,
+  "attempts_without_timing": 0,
+  "check_cost_nano": 24468000,
+  "spent_nano": 24468000,
+  "remaining_jobs": 2170,
+  "projected_total_nano": 1478275000
+}

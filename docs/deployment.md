@@ -810,8 +810,13 @@ run compares the 10 conversations as whole groups and gives p = 0.0547, so the
 evidence for other conversations is suggestive, not conclusive. Reranking cost
 about $0.0013 per question, and the LLM reranker with the same model cost about
 $0.0003. The test changed the depth and the reranker together, was in English
-only, and used the same model to write and judge the answers. It did not test
-depth 50 without Decisions. Decisions stays opt-in, because it needs an OpenAI
+only, and used the same model to write and judge the answers. A
+[separate, stronger judge](https://github.com/udjin-labs/mnemostack/blob/main/benchmarks/locomo-rejudge/README.md)
+gave almost the same gain on the same answers: 71.0% against 68.8%, with McNemar
+p = 0.0048 and p = 0.0547 by conversation. It is not a new sample, so the
+evidence stays suggestive. Its literal rule also rejected some answers for facts
+that the question did not ask for. The tests did not include depth 50 without
+Decisions. Decisions stays opt-in, because it needs an OpenAI
 key and sends candidate text to OpenAI.
 
 ### Lexical search beyond the in-process BM25

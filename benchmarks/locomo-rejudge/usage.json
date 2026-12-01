@@ -1,0 +1,14 @@
+{
+  "cost_nano": 1305996000,
+  "failed_attempts_by_code": {
+    "judge_request_failed": 2
+  },
+  "input_tokens": 329485,
+  "missing_usage": 2,
+  "output_tokens": 60272,
+  "requests": 2214,
+  "requests_by_status": {
+    "200": 2212,
+    "none": 2
+  }
+}

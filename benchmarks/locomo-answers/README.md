@@ -183,6 +183,8 @@ pilot used 8 workers, and the full run used 16.
   default of 15, or with another request limit, was not measured.
 - The test changes the depth and the reranker together. It does not show how
   much each one adds.
+- A [second judge](../locomo-rejudge/README.md) gave almost the same gain on the
+  same answers. It does not change this result.
 - The same model wrote and judged the answers. This can affect the scores and
   the comparison.
 - LoCoMo is public, so the models may have seen it in training.
