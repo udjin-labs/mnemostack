@@ -49,8 +49,9 @@ In a new chat, ask Claude:
 
 > List the MCP tools you have available from mnemostack.
 
-You should see `health`, `search`, `answer`, `feedback`, `resolve`, `invalidate`, and `remember` (plus `graph_query`
-and `graph_add_triple` if a Memgraph URI was passed). Then:
+You should see `health`, `search`, `answer`, `feedback`, `resolve`, `invalidate`,
+and `remember`. If a Memgraph URI was passed, you should also see
+`graph_query`, `graph_add_triple`, and `graph_invalidate`.
 
 > Use mnemostack to search for "VPN failover" with limit 1.
 

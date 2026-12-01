@@ -272,7 +272,7 @@ def test_secret_policy_blocks_metadata_and_graph_without_echo(monkeypatch, tmp_p
 
 
 @pytest.mark.parametrize("prefix", ["", "/api"])
-@pytest.mark.parametrize("route", ["/memories", "/triples"])
+@pytest.mark.parametrize("route", ["/memories", "/triples", "/triples/invalidate"])
 def test_secret_policy_does_not_echo_invalid_body(monkeypatch, tmp_path, prefix, route):
     from fastapi import FastAPI
 
@@ -282,9 +282,13 @@ def test_secret_policy_does_not_echo_invalid_body(monkeypatch, tmp_path, prefix,
         parent = FastAPI()
         parent.mount(prefix, app)
         app = parent
-    body = {"items": [{"text": [token]}]} if route == "/memories" else {
-        "triples": [{"subject": [token], "predicate": "uses", "object": "service"}],
-    }
+    triple = {"subject": [token], "predicate": "uses", "object": "service"}
+    if route == "/memories":
+        body = {"items": [{"text": [token]}]}
+    elif route == "/triples":
+        body = {"triples": [triple]}
+    else:
+        body = triple
     response = TestClient(app).post(prefix + route, headers={"X-API-Key": keys["write"]}, json=body)
     assert response.status_code == 422
     assert response.json() == {"detail": "invalid ingest request"}
@@ -1432,7 +1436,7 @@ def test_metadata_validity_interval_must_be_increasing():
     ) is None
 
 
-def _triples_app(monkeypatch, tmp_path):
+def _triples_app(monkeypatch, tmp_path, *, secret_policy="off", auth_enabled=True):
     import mnemostack.graph.factory as graph_factory
     import mnemostack.server as srv
 
@@ -1442,8 +1446,15 @@ def _triples_app(monkeypatch, tmp_path):
         def add_triple(self, **kw):
             calls.append(kw)
 
+        def invalidate(self, subject, predicate, obj, ended, *, tenant):
+            calls.append(dict(subject=subject, predicate=predicate, obj=obj, ended=ended,
+                              tenant=tenant))
+            if subject == "boom":
+                raise RuntimeError("private backend detail")
+            return 0 if subject == "missing" else 1
+
         def close(self):
-            pass
+            calls.append({"driver_closed": True})
 
     monkeypatch.setattr(graph_factory, "make_graph_store", lambda *a, **k: _G())
     emb = _CountingEmbedding()
@@ -1474,10 +1485,113 @@ def _triples_app(monkeypatch, tmp_path):
         ServerConfig(
             provider_name="fake", llm_name="fake",
             graph_uri="bolt://graph.invalid:7687",
-            auth_enabled=True, keys_file=str(tmp_path / "k4.json"),
+            auth_enabled=auth_enabled, keys_file=str(tmp_path / "k4.json"),
+            default_tenant="fallback",
+            secret_policy=secret_policy,
         )
     )
-    return TestClient(app), {"X-API-Key": wk}, calls
+    return TestClient(app), {"X-API-Key": wk} if auth_enabled else {}, calls
+
+
+@pytest.mark.parametrize(("subject", "closed"), [("a", 1), ("missing", 0)])
+@pytest.mark.parametrize(("auth_enabled", "tenant"), [(True, "alpha"), (False, "fallback")])
+def test_triples_invalidate_uses_tenant(monkeypatch, tmp_path, subject, closed, auth_enabled, tenant):
+    client, headers, calls = _triples_app(monkeypatch, tmp_path, auth_enabled=auth_enabled)
+    body = {"subject": subject, "predicate": "KNOWS", "object": "b",
+            "valid_until": "2026-01-01", "tenant": "other"}
+    response = client.post("/triples/invalidate", headers=headers, json=body)
+    assert response.status_code == 200
+    assert response.json() == {"closed": closed}
+    assert calls == [dict(subject=subject, predicate="KNOWS", obj="b",
+                          ended="2026-01-01", tenant=tenant)]
+
+
+def test_triples_invalidate_requires_write_scope(monkeypatch, tmp_path):
+    from mnemostack.auth import FileKeyStore
+
+    client, _headers, calls = _triples_app(monkeypatch, tmp_path)
+    _, key = FileKeyStore(tmp_path / "k4.json").issue("alpha", ["read"])
+    response = client.post("/triples/invalidate", headers={"X-API-Key": key},
+                           json={"subject": "a", "predicate": "P", "object": "b"})
+    assert response.status_code == 403
+    assert calls == []
+
+
+@pytest.mark.parametrize("invalid", [
+    {"subject": " "}, {"valid_until": "bad date"}, {"valid_until": "current"},
+    {"valid_until": "9999-12-31T23:59:59-01:00"},
+    {"valid_until": "0001-01-01T00:00:00+01:00"},
+])
+def test_triples_invalidate_rejects_invalid_fields(monkeypatch, tmp_path, invalid):
+    client, headers, calls = _triples_app(monkeypatch, tmp_path)
+    body = {"subject": "a", "predicate": "P", "object": "b", **invalid}
+    response = client.post("/triples/invalidate", headers=headers, json=body)
+    assert response.status_code == 400
+    if "valid_until" in invalid:
+        assert response.json() == {"detail": "valid_until must be ISO-8601"}
+    assert calls == []
+
+
+def test_triples_invalidate_validates_before_checking_graph(monkeypatch, tmp_path):
+    app, _store, _emb, keys = _ingest_app(monkeypatch, tmp_path)
+    client = TestClient(app)
+    headers = {"X-API-Key": keys["write"]}
+    body = {"subject": "a", "predicate": "P", "object": "b"}
+    response = client.post("/triples/invalidate", headers=headers,
+                           json={**body, "valid_until": "current"})
+    assert response.status_code == 400
+    response = client.post("/triples/invalidate", headers=headers, json=body)
+    assert response.status_code == 503
+    assert response.json() == {"detail": "graph is not configured"}
+
+
+def test_triples_invalidate_reports_store_unavailable(monkeypatch, tmp_path, caplog):
+    import mnemostack.graph.factory as graph_factory
+
+    client, headers, calls = _triples_app(monkeypatch, tmp_path)
+
+    def unavailable(*_args, **_kwargs):
+        raise RuntimeError("private factory detail")
+
+    body = {"subject": "boom", "predicate": "P", "object": "b"}
+    with monkeypatch.context() as patch, caplog.at_level("DEBUG"):
+        patch.setattr(graph_factory, "make_graph_store", unavailable)
+        response = client.post("/triples/invalidate", headers=headers, json=body)
+    assert response.status_code == 503
+    assert response.json() == {"detail": "graph unavailable"}
+    assert "private factory detail" not in caplog.text
+    assert calls == []
+
+    # A later request can acquire and retire its driver after construction failed.
+    response = client.post("/triples/invalidate", headers=headers, json=body)
+    assert response.status_code == 502
+    assert calls[-1] == {"driver_closed": True}
+
+
+def test_triples_invalidate_retires_driver_on_failure(monkeypatch, tmp_path, caplog):
+    client, headers, calls = _triples_app(monkeypatch, tmp_path)
+    response = client.post("/triples/invalidate", headers=headers,
+                           json={"subject": "boom", "predicate": "P", "object": "b"})
+    assert response.status_code == 502
+    assert response.json() == {"detail": "graph retraction failed"}
+    assert "private backend detail" not in caplog.text
+    assert calls[-1] == {"driver_closed": True}
+
+
+def test_triples_invalidate_accepts_secret_and_defaults_to_utc_now(monkeypatch, tmp_path):
+    from datetime import datetime, timedelta, timezone
+
+    client, headers, calls = _triples_app(monkeypatch, tmp_path, secret_policy="block")
+    token = "gh" + "p_" + "test" + "Ab7cDe9f" * 4
+    before = datetime.now(timezone.utc)
+    response = client.post("/triples/invalidate", headers=headers,
+                           json={"subject": token, "predicate": "P", "object": "b"})
+    assert response.status_code == 200
+    assert response.json() == {"closed": 1}
+    assert calls[0]["subject"] == token
+    ended = datetime.fromisoformat(calls[0]["ended"])
+    assert ended.utcoffset() == timedelta(0)
+    assert before <= ended <= datetime.now(timezone.utc)
 
 
 def test_triples_reject_surrogates_and_noncanonical_predicates(monkeypatch, tmp_path):

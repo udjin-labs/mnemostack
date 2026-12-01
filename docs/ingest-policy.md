@@ -44,7 +44,9 @@ the SDK's remote chunk helper.
 Checks cover text, source names, tags, and nested metadata, including dictionary
 keys. Built-in file ingestion checks complete file text before chunking.
 Enrichment output is checked again before storage. HTTP and MCP graph writes
-check their structured input; `TripleExtractor` checks text before its LLM call.
+that add facts check their structured input. Graph retractions are not blocked, so
+a fact that contains a secret can still be retracted. `TripleExtractor` checks text
+before its LLM call.
 
 Recognized formats are GitHub classic and fine-grained tokens, GitLab PATs with
 the standard prefix, Slack bot tokens, Vault `hvs` tokens, and complete PEM/OpenSSH
