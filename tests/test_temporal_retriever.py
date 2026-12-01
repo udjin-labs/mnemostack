@@ -281,6 +281,28 @@ def test_store_exception_returns_empty_and_logs(caplog):
         mnemostack_logger.propagate = original_mnem
 
 
+@pytest.mark.parametrize("search_fails", [False, True])
+def test_scroll_failure_preserves_direct_call_fallback(search_fails):
+    class _Store(_FakeVectorStore):
+        def scroll(self, **kwargs):
+            raise RuntimeError("scroll failed")
+
+        def search(self, *args, **kwargs):
+            if search_fails:
+                raise RuntimeError("search failed")
+            return super().search(*args, **kwargs)
+
+    retriever = TemporalRetriever(_FakeEmbedding(), _Store(_hits(1)))
+    direct_hits = retriever.search("2026-04-15")
+    assert [hit.id for hit in direct_hits] == ([] if search_fails else ["mem-0"])
+
+    errors = []
+    assert retriever.search("2026-04-15", on_error=errors.append) == direct_hits
+    assert [str(error) for error in errors] == (
+        ["scroll failed", "search failed"] if search_fails else ["scroll failed"]
+    )
+
+
 def test_explain_empty_reports_no_parse_only_when_unparsed():
     retriever = TemporalRetriever(
         embedding=_FakeEmbedding(),

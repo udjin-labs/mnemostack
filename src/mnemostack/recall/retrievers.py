@@ -2411,8 +2411,18 @@ class TemporalRetriever(Retriever):
         return "temporal:no_parse" if not self.extractor(query) else None
 
     accepts_recall_scope = True
+    accepts_on_error = True
 
-    def search(self, query, limit=10, filters=None, tenant=None, recall_scope=None):
+    def search(
+        self,
+        query,
+        limit=10,
+        filters=None,
+        tenant=None,
+        recall_scope=None,
+        *,
+        on_error: Callable[[Exception], None] | None = None,
+    ):
         # Pass tenant only when set (a custom store may lack the parameter).
         tkw = {"tenant": tenant} if tenant is not None else {}
         parsed_or_window = self.extractor(query)
@@ -2471,7 +2481,11 @@ class TemporalRetriever(Retriever):
                 day_start, day_end, {"gte": start_dt, "lte": end_dt}
             )
 
-        if strict_bounds is not None and hasattr(self.vector_store, "scroll"):
+        if (
+            target_date is not None
+            and strict_bounds is not None
+            and hasattr(self.vector_store, "scroll")
+        ):
             try:
                 strict_filter = dict(temporal_filter)
                 strict_filter[self.timestamp_key] = {
@@ -2519,6 +2533,8 @@ class TemporalRetriever(Retriever):
                     end_dt,
                     exc,
                 )
+                if on_error is not None:
+                    on_error(exc)
 
         self._space_guard.ensure()
         from .query_vectors import query_vector
@@ -2535,6 +2551,8 @@ class TemporalRetriever(Retriever):
                 end_dt,
                 exc,
             )
+            if on_error is not None:
+                on_error(exc)
             return []
         return self._to_results(hits)
 

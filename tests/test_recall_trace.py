@@ -2,10 +2,15 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
+from threading import Event
+from types import SimpleNamespace
+from unittest.mock import Mock
+
 import pytest
 
 from mnemostack.recall import Recaller, RecallResult, RecallTrace, apply_rerank_safe
-from mnemostack.recall.retrievers import Retriever
+from mnemostack.recall.retrievers import Retriever, TemporalRetriever
 
 
 class _ListRetriever(Retriever):
@@ -94,6 +99,82 @@ def test_failed_retriever_marks_degraded_and_keeps_others():
     assert "retriever:broken:failed" in trace.degraded
     broken = next(rt for rt in trace.retrievers if rt.name == "broken")
     assert broken.error is not None and "backend down" in broken.error
+
+
+@pytest.mark.parametrize(
+    ("scroll_fails", "search_fails"),
+    [(True, False), (True, True), (False, False)],
+)
+def test_temporal_store_failures_in_trace(scroll_fails, search_fails):
+    hits = _results("temporal", ["dated"])
+    hits[0].payload["timestamp"] = "2026-04-15T12:00:00Z"
+    store = SimpleNamespace(
+        scroll=Mock(return_value=hits, side_effect=RuntimeError("scroll failed") if scroll_fails else None),
+        search=Mock(return_value=hits, side_effect=ValueError("search failed") if search_fails else None),
+    )
+    temporal = TemporalRetriever(SimpleNamespace(embed=lambda _: [0.1]), store)
+    recaller = Recaller(
+        retrievers=[temporal, _ListRetriever("vector", _results("vector", ["other"]))],
+    )
+    trace = RecallTrace()
+    results = recaller.recall("2026-04-15", limit=5, trace=trace)
+
+    assert {r.id for r in results} == ({"other"} if search_fails else {"other", "dated"})
+    arm = next(rt for rt in trace.retrievers if rt.name == "temporal")
+    assert [rid for rid, _ in arm.ranked] == ([] if search_fails else ["dated"])
+    assert arm.error == ("RuntimeError: scroll failed" if scroll_fails else None)
+    assert trace.degraded == (["retriever:temporal:failed"] if scroll_fails else [])
+
+
+def test_temporal_errors_are_local_to_concurrent_recalls():
+    fallback_started = Event()
+    healthy_finished = Event()
+    hits = _results("temporal", ["dated"])
+    hits[0].payload["timestamp"] = "2026-04-15T12:00:00Z"
+
+    def scroll(*, filters, **kwargs):
+        if filters["workspace"] == "failing":
+            raise RuntimeError("scroll failed")
+        return hits
+
+    def search(*args, **kwargs):
+        fallback_started.set()
+        assert healthy_finished.wait(timeout=5)
+        return hits
+
+    temporal = TemporalRetriever(
+        SimpleNamespace(embed=lambda _: [0.1]), SimpleNamespace(scroll=scroll, search=search),
+    )
+    recaller = Recaller(retrievers=[temporal])
+
+    def recall(workspace):
+        trace = RecallTrace()
+        results = recaller.recall("2026-04-15", filters={"workspace": workspace}, trace=trace)
+        assert [r.id for r in results] == ["dated"]
+        return trace
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        failing = executor.submit(recall, "failing")
+        try:
+            assert fallback_started.wait(timeout=5)
+            healthy_trace = executor.submit(recall, "healthy").result(timeout=5)
+        finally:
+            healthy_finished.set()
+        failing_trace = failing.result(timeout=5)
+
+    assert healthy_trace.degraded == []
+    assert failing_trace.degraded == ["retriever:temporal:failed"]
+
+
+def test_temporal_override_without_on_error_still_works():
+    class _LegacyTemporal(TemporalRetriever):
+        def search(self, query, limit=10, filters=None):
+            return _results("temporal", ["legacy"])
+
+    recaller = Recaller(retrievers=[_LegacyTemporal(object(), object())])
+    trace = RecallTrace()
+    assert [r.id for r in recaller.recall("2026-04-15", trace=trace)] == ["legacy"]
+    assert trace.degraded == []
 
 
 def test_empty_retriever_with_reason_marks_note():

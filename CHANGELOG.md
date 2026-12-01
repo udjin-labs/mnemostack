@@ -21,6 +21,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - License the OpenClaw plugin under Apache-2.0. This change does not affect
   the licence of versions already published.
 
+### Fixed
+- Report temporal lookup failures in recall traces and in `degraded`, even
+  when the fallback returns results.
+- Reject graph triple dates that overflow during UTC conversion before
+  writing to the graph.
+
 ## [3.6.0] - 2026-11-29
 
 ### Added

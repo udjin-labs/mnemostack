@@ -647,6 +647,22 @@ REMOTE_MAX_TRIPLE_CHARS = 512
 REMOTE_MAX_VALIDITY_CHARS = 64
 
 
+def _parse_remote_triple_bound(value: str) -> datetime | None:
+    if not isinstance(value, str) or len(value) > REMOTE_MAX_VALIDITY_CHARS:
+        return None
+    parsed = _parse_iso_timestamp(value)
+    if parsed is None:
+        return None
+
+    from mnemostack.recall.validity import to_utc_iso
+
+    try:
+        to_utc_iso(value)
+    except OverflowError:
+        return None
+    return parsed
+
+
 def validate_remote_triple(
     subject: str,
     predicate: str,
@@ -673,15 +689,11 @@ def validate_remote_triple(
         )
     vf_dt = None
     if valid_from is not None:
-        if not isinstance(valid_from, str) or len(valid_from) > REMOTE_MAX_VALIDITY_CHARS:
-            return "valid_from must be ISO-8601"
-        vf_dt = _parse_iso_timestamp(valid_from)
+        vf_dt = _parse_remote_triple_bound(valid_from)
         if vf_dt is None:
             return "valid_from must be ISO-8601"
     if valid_until is not None and valid_until != "current":
-        if not isinstance(valid_until, str) or len(valid_until) > REMOTE_MAX_VALIDITY_CHARS:
-            return "valid_until must be ISO-8601 or 'current'"
-        vu_dt = _parse_iso_timestamp(valid_until)
+        vu_dt = _parse_remote_triple_bound(valid_until)
         if vu_dt is None:
             return "valid_until must be ISO-8601 or 'current'"
         if vf_dt is not None and _instants_not_increasing(vf_dt, vu_dt):
@@ -701,13 +713,6 @@ def validate_remote_triple_invalidation(
     problem = validate_remote_triple(subject, predicate, obj, None, valid_until)
     if problem:
         return problem.removesuffix(" or 'current'")
-    if valid_until is not None:
-        from mnemostack.recall.validity import to_utc_iso
-
-        try:
-            to_utc_iso(valid_until)
-        except OverflowError:
-            return "valid_until must be ISO-8601"
     return None
 
 
