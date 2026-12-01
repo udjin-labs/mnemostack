@@ -29,6 +29,7 @@ carefully.
 | `POST /recall` | 🟢 | `RecallRequest` → `RecallResponse`. Fields are additive-only within a major line. |
 | `POST /answer` | 🟢 | `AnswerRequest` → `AnswerResponse`. |
 | `POST /feedback` | 🟢 | `FeedbackRequest` → `FeedbackResponse`. |
+| `POST /triples/invalidate` | 🟢 | Requires a configured graph and `write` scope. Returns the count of open facts closed. |
 | `GET /health` | 🟢 | Existing shape preserved. |
 | `GET /healthz` | 🟢 | Liveness; `{status, version}`. |
 | `GET /readyz` | 🟢 | Readiness; 503 when Qdrant/embedding down. Graph is deliberately not gated. |
@@ -256,11 +257,9 @@ is a 🟢 documented behavior.
 🟢 **Stable**: `mnemostack_search`, `mnemostack_answer`, `mnemostack_health`,
 `mnemostack_invalidate`, `mnemostack_feedback` — parameters are additive-only.
 
-🟡 **Conditional**: `mnemostack_graph_query`, `mnemostack_graph_add_triple` are
-only registered when a graph URI is configured — a client must not assume they
-exist. Their shapes are otherwise stable. Under `--auth` they are tenant-scoped
-(the query is confined to the key's tenant; the write is stamped with it), not
-fail-closed — see below.
+🟡 **Conditional**. `mnemostack_graph_query`, `mnemostack_graph_add_triple`, and
+`mnemostack_graph_invalidate` are registered only when a graph URI is configured.
+Their shapes are stable. Under `--auth`, each uses the key's tenant.
 
 **Under `mcp-serve --auth` (🟢 stable).** The stdio transport binds one client per
 process, so the server runs *as* a single principal: the key (`--api-key` /
@@ -270,11 +269,13 @@ effect immediately mid-session. `search`/`answer` require `read`,
 `invalidate`/`feedback` require `write`, and the tenant is threaded into recall,
 answer, and invalidate. The graph is **tenant-scoped** (see
 [Multi-tenancy & authentication](#multi-tenancy--authentication)): the recall
-pipeline keeps its graph-resurrection stage (confined to the caller's tenant), and
-the graph tools are tenant-scoped rather than fail-closed — `mnemostack_graph_query`
-is confined to the key's tenant, `mnemostack_graph_add_triple` (still `write`-scoped)
-is stamped with it. `mnemostack_health` requires `read` and reports point counts for the key's tenant. Without `--auth` the tools
-behave exactly as listed above.
+pipeline keeps its graph-resurrection stage confined to the caller's tenant.
+`mnemostack_graph_query` reads from that tenant. `mnemostack_graph_add_triple`
+stamps new facts with it and `mnemostack_graph_invalidate` closes matching open
+facts in it. Both graph write tools require `write`. Adding the same triple
+again without `valid_until` makes it current again.
+`mnemostack_health` requires `read` and reports point counts for the key's tenant.
+Without `--auth` the tools behave exactly as listed above.
 
 ## Python library
 
@@ -492,10 +493,10 @@ vector store's `tenant_id`):
   into the result payload, so graph hits survive the `filter_by_tenant` backstop
   instead of being dropped. Under `mcp-serve --auth` / `serve --auth` a tenant only
   ever resurrects or queries its own subgraph.
-- **MCP graph tools** are no longer fail-closed under auth: `mnemostack_graph_query`
-  (a structured SPO query) and `mnemostack_graph_add_triple` are tenant-scoped —
-  the query is confined to the key's tenant and the write is stamped with it
-  (`add_triple` still requires the `write` scope).
+- **MCP graph tools** use the key's tenant. `mnemostack_graph_query` reads from
+  it, `mnemostack_graph_add_triple` stamps new facts with it, and
+  `mnemostack_graph_invalidate` closes matching open facts in it.
+  Both graph write tools require the `write` scope.
 - **`tenant=None` stays single-tenant**: on a graph with no `tenant` property,
   every unscoped write/read behaves exactly as pre-1.0 (an existing single-tenant
   graph is untouched and needs no migration). Unscoped writes are additionally

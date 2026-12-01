@@ -88,6 +88,9 @@ Tools are prefixed with `mnemostack_` in the wire protocol:
 - `remember`: store a memory
 - `graph_query` *(only when `--memgraph-uri` is set)* — point-in-time Cypher over the graph
 - `graph_add_triple` *(only when `--memgraph-uri` is set)* — add a temporal fact
+- `graph_invalidate` closes matching open facts when the graph is configured.
+
+Adding the same triple again without `valid_until` makes it current again.
 
 `search` and `answer` accept `limit` and `token_budget` to bound output size;
 `search` returns full result text and neither tool accepts `tier`.

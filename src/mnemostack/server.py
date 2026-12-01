@@ -1,9 +1,9 @@
 """FastAPI service wrapper for mnemostack.
 
-Exposes `/recall`, `/answer`, `/memories`, `/triples`, `/feedback`, `/health`,
-and `/metrics` over HTTP so callers in any language (Node, Go, Rust, curl) can
-use mnemostack without a Python SDK — reads AND writes: `/memories` embeds
-server-side and stores under the caller's tenant.
+Exposes `/recall`, `/answer`, `/memories`, `/triples`, `/triples/invalidate`,
+`/feedback`, `/health`, and `/metrics` over HTTP. Callers in any language
+can read and write without a Python SDK. `/memories` embeds server-side and
+stores under the caller's tenant.
 
 Start from the CLI:
 
@@ -28,6 +28,7 @@ import time
 import weakref
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from functools import partial
 from typing import Annotated, Any, Literal
 
@@ -71,6 +72,8 @@ from mnemostack.ingest import (
     REMOTE_MAX_TAGS,
     REMOTE_MAX_TEXT_CHARS,
     REMOTE_MAX_TIMESTAMP_CHARS,
+    REMOTE_MAX_TRIPLE_CHARS,
+    REMOTE_MAX_VALIDITY_CHARS,
     REMOTE_SOURCE_BATCH,
     IngestItem,
     RemoteRequestTooLarge,
@@ -85,6 +88,7 @@ from mnemostack.ingest import (
     validate_remote_item,
     validate_remote_source,
     validate_remote_triple,
+    validate_remote_triple_invalidation,
 )
 from mnemostack.ingest_policy import IngestPolicyError, SecretPolicy
 from mnemostack.llm import get_llm
@@ -417,6 +421,17 @@ class TriplesResponse(BaseModel):
     results: list[TripleResultOut]
     added: int
     failed: int
+
+
+class TripleInvalidateRequest(BaseModel):
+    subject: str = Field(..., min_length=1, max_length=REMOTE_MAX_TRIPLE_CHARS)
+    predicate: str = Field(..., min_length=1, max_length=REMOTE_MAX_TRIPLE_CHARS)
+    object: str = Field(..., min_length=1, max_length=REMOTE_MAX_TRIPLE_CHARS)
+    valid_until: str | None = Field(None, max_length=REMOTE_MAX_VALIDITY_CHARS)
+
+
+class TripleInvalidateResponse(BaseModel):
+    closed: int
 
 
 class InvalidateRequest(BaseModel):
@@ -1211,11 +1226,14 @@ def build_app(config: ServerConfig | None = None) -> FastAPI:
     graph_probe: dict[str, Any] = {"driver": None, "users": 0}
     graph_probe_lock = threading.Lock()
 
-    def _close_driver(d: Any) -> None:
+    def _close_driver(d: Any, *, log_traceback: bool = True) -> None:
         try:
             d.close()
-        except Exception:
-            log.debug("graph probe close failed", exc_info=True)
+        except Exception as exc:
+            if log_traceback:
+                log.debug("graph probe close failed", exc_info=True)
+            else:
+                log.debug("graph store close failed: %s", type(exc).__name__)
 
     def _release_graph_probe(slot: dict[str, Any], *, retire: bool) -> None:
         nonlocal graph_probe
@@ -1262,7 +1280,9 @@ def build_app(config: ServerConfig | None = None) -> FastAPI:
     triples_store: dict[str, Any] = {"driver": None, "users": 0}
     triples_store_lock = threading.Lock()
 
-    def _release_triples_store(slot: dict[str, Any], *, retire: bool) -> None:
+    def _release_triples_store(
+        slot: dict[str, Any], *, retire: bool, log_close_traceback: bool = True
+    ) -> None:
         nonlocal triples_store
         with triples_store_lock:
             slot["users"] -= 1
@@ -1272,7 +1292,7 @@ def build_app(config: ServerConfig | None = None) -> FastAPI:
                     triples_store = {"driver": None, "users": 0}
             close = bool(slot.get("retired")) and slot["users"] == 0
         if close and slot["driver"] is not None:
-            _close_driver(slot["driver"])
+            _close_driver(slot["driver"], log_traceback=log_close_traceback)
 
     @asynccontextmanager
     async def lifespan(app):
@@ -1607,7 +1627,9 @@ def build_app(config: ServerConfig | None = None) -> FastAPI:
     @app.exception_handler(RequestValidationError)
     async def _validation_error_handler(request, exc):  # noqa: ANN001 — FastAPI signature
         route_path = getattr(request.scope.get("route"), "path", None)
-        if cfg.secret_policy == "block" and route_path in ("/memories", "/triples"):
+        if cfg.secret_policy == "block" and route_path in (
+            "/memories", "/triples", "/triples/invalidate",
+        ):
             return JSONResponse(status_code=422, content={"detail": "invalid ingest request"})
         # The default 422 renderer echoes the raw offending input into the
         # response body; a lone surrogate in it (valid JSON escape) crashes
@@ -2348,6 +2370,55 @@ def build_app(config: ServerConfig | None = None) -> FastAPI:
             )
         return TriplesResponse(results=results, added=added, failed=failed)
 
+    @app.post("/triples/invalidate", response_model=TripleInvalidateResponse)
+    def triples_invalidate_endpoint(
+        req: TripleInvalidateRequest,
+        principal=Depends(_require("write")),  # noqa: B008
+    ):
+        """Close matching open graph facts in the caller's tenant.
+
+        The end time defaults to now in UTC. Adding the same triple again
+        without valid_until makes it current again.
+        """
+        problem = validate_remote_triple_invalidation(
+            req.subject, req.predicate, req.object, req.valid_until
+        )
+        if problem:
+            raise HTTPException(status_code=400, detail=problem)
+        if not cfg.graph_uri:
+            raise HTTPException(status_code=503, detail="graph is not configured")
+        tenant = _tenant_of(principal)
+        ended = req.valid_until or datetime.now(timezone.utc).isoformat()
+        from mnemostack.graph.factory import make_graph_store
+
+        try:
+            with triples_store_lock:
+                slot = triples_store
+                if slot["driver"] is None:
+                    slot["driver"] = make_graph_store(
+                        cfg.graph_uri,
+                        timeout=cfg.graph_timeout,
+                        user=cfg.graph_user,
+                        password=cfg.graph_password,
+                        database=cfg.graph_database,
+                    )
+                slot["users"] += 1
+                gs = slot["driver"]
+        except Exception as exc:
+            log.warning("triples invalidate endpoint: graph unavailable: %s", type(exc).__name__)
+            raise HTTPException(status_code=503, detail="graph unavailable") from None
+        retire = True
+        try:
+            closed = gs.invalidate(req.subject, req.predicate, req.object, ended, tenant=tenant)
+            retire = False
+        except Exception as exc:
+            log.warning("triples invalidate endpoint: graph retraction failed: %s", type(exc).__name__)
+            raise HTTPException(status_code=502, detail="graph retraction failed") from None
+        finally:
+            _release_triples_store(slot, retire=retire, log_close_traceback=False)
+        counter("mnemostack.server.triples_closed", closed)
+        return TripleInvalidateResponse(closed=closed)
+
     def _selector_problem(ids: Any, source: Any) -> str | None:
         """Exactly one selector: a request naming both is ambiguous about
         which one bounds the operation, and one naming neither would be an
@@ -2566,9 +2637,9 @@ def build_app(config: ServerConfig | None = None) -> FastAPI:
         root's points, matching `/invalidate` — points carrying no
         `index_root` tag are not protected by the guard.
 
-        Erasure is immediate for every Qdrant-backed recall arm. Graph facts
-        written via `/triples` are separate records and are not deleted by
-        this endpoint.
+        Erasure is immediate for every Qdrant-backed recall arm. This endpoint
+        does not delete graph facts. `POST /triples/invalidate` and
+        `mnemostack_graph_invalidate` close open graph facts without erasing them.
         """
         problem = _selector_problem(req.ids, req.source)
         if problem is None:

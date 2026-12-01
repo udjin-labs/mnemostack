@@ -7,6 +7,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ## [Unreleased]
 
 ### Added
+- Retract one graph triple per call with `POST /triples/invalidate` or
+  `mnemostack_graph_invalidate`.
 - `mnemostack doctor` warns when file-backed BM25 can return retracted text.
 
 ### Changed

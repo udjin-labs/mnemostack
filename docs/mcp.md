@@ -2,7 +2,7 @@
 
 ## Overview
 
-Mnemostack exposes durable agent memory through MCP tools. Run the MCP server locally, connect it to an MCP-capable client, and your agent can search indexed memories, synthesize answers, record feedback, and, when Memgraph is configured, query or write temporal graph facts.
+Mnemostack exposes durable agent memory through MCP tools. Run the MCP server locally, connect it to an MCP-capable client, and your agent can search indexed memories, synthesize answers, record feedback, and, when Memgraph is configured, query, add, or retract temporal graph facts.
 
 The default transport is stdio. An optional authenticated Streamable HTTP transport supports shared remote access. Both use lazy initialization: component failures are returned as structured JSON from the tools.
 
@@ -127,7 +127,15 @@ For a multi-tenant deployment, run the server as one authenticated tenant with `
 mnemostack mcp-serve --auth --api-key "$MNEMOSTACK_API_KEY" --collection my-memory
 ```
 
-The key (`--api-key` or `MNEMOSTACK_API_KEY`) resolves the tenant + scopes for the whole process — the natural fit for how an MCP client passes secrets in its server config. It is **re-verified on every tool call**, so revoking it stops the session immediately (fail closed). Tools are scope-gated — `mnemostack_search` / `mnemostack_answer` need `read`; `mnemostack_remember` / `mnemostack_invalidate` / `mnemostack_feedback` / `mnemostack_graph_add_triple` need `write` — and every data/graph tool call is confined to the key's tenant. (`mnemostack_health` requires `read` and reports point counts for the key's tenant; revocation blocks it too.) Issue keys with `mnemostack keys add --tenant <id> --scopes read,write` (and set per-tenant quotas with `mnemostack quota set`). Auth is **off by default** — an unauthenticated `mcp-serve` behaves exactly as before.
+The key (`--api-key` or `MNEMOSTACK_API_KEY`) sets the process tenant and scopes.
+The server re-verifies it on every tool call, so revocation takes effect
+on the next call. A failed key check blocks the call. Each data and graph tool call
+is confined to the key's tenant. Search, answer, graph query, and health
+require `read`. The health tool reports point counts for the key's tenant.
+`mnemostack_remember`, `mnemostack_invalidate`, `mnemostack_feedback`,
+`mnemostack_graph_add_triple`, and `mnemostack_graph_invalidate` require `write`.
+Issue keys with `mnemostack keys add --tenant <id> --scopes read,write` and set
+per-tenant quotas with `mnemostack quota set`. Auth is off by default.
 
 ### Library extension hooks (`build_server`)
 
@@ -394,7 +402,9 @@ For clients that do not support per-server `env`, export variables before starti
 
 ## Available tools
 
-Seven base tools are always registered (`health`, `search`, `answer`, `feedback`, `resolve`, `invalidate`, `remember`); two graph tools (`graph_query`, `graph_add_triple`) appear only when a Memgraph URI is configured.
+Seven base tools are always registered (`health`, `search`, `answer`, `feedback`,
+`resolve`, `invalidate`, `remember`). Three graph tools (`graph_query`,
+`graph_add_triple`, `graph_invalidate`) appear only when a Memgraph URI is configured.
 
 ### `mnemostack_health`
 
@@ -744,6 +754,30 @@ Every failure carries `error_kind` (`invalid_argument` for contract violations �
 
 **Example usage scenario:** When a project handoff happens, write `subject: "alice", predicate: "owns", obj: "billing-api", valid_from: "2026-05-11"` so future temporal graph queries can recover ownership.
 
+### `mnemostack_graph_invalidate`
+
+Retract one triple in the caller's tenant. The tool requires a configured graph
+and the `write` scope. Pass `subject`, `predicate`, and `obj` as strings, using
+the same rules as `mnemostack_graph_add_triple`. The optional `valid_until`
+is an ISO-8601 end time and defaults to now in UTC.
+
+The tool closes only open facts and returns `{"ok": true, "closed": n}`.
+An open fact has no end time or uses the `current` marker. A fact with an end
+time counts as zero, even if that time is in the future. Missing facts and
+facts in other tenants also count as zero.
+
+Retraction matches facts regardless of node labels. Adding a triple over HTTP
+or MCP uses `Entity` nodes. If either node on the closed fact has a different
+label in place of `Entity`, adding the triple again creates a separate fact
+and the original stays closed.
+
+You can set an end time before the fact's `valid_from`. The fact then matches
+no `as_of` time.
+
+Failures return `ok: false` and an `error_kind` of `invalid_argument`,
+`unauthorized`, or `error`. Over HTTP, use `POST /triples/invalidate` with
+`object` in place of `obj`. The HTTP response contains only `closed`.
+
 ## Recommended agent instructions
 
 Add a short instruction block to agents that can use the MCP tools:
@@ -771,6 +805,7 @@ If graph tools are available, add:
 Use mnemostack_graph_query for relationship or point-in-time questions, such as who
 owned a service on a date. Use mnemostack_graph_add_triple only for explicit facts
 from the user, project docs, or tool output; do not write inferred facts as truth.
+Use mnemostack_graph_invalidate to close a superseded graph fact.
 ```
 
 ## Common workflows
@@ -998,7 +1033,9 @@ mnemostack mcp-serve \
 
 ### Graph tools not appearing: Memgraph not configured
 
-`mnemostack_graph_query` and `mnemostack_graph_add_triple` are registered only when a Memgraph URI is configured at server startup.
+`mnemostack_graph_query`, `mnemostack_graph_add_triple`, and
+`mnemostack_graph_invalidate` are registered only when a Memgraph URI is configured
+at server startup.
 
 Fix:
 

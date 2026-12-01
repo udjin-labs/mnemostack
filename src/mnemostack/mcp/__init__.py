@@ -24,6 +24,10 @@ Tools exposed:
     - mnemostack_remember: store a memory
     - mnemostack_graph_query — query knowledge graph (optional, requires Memgraph)
     - mnemostack_graph_add_triple — add a fact to the graph
+    - mnemostack_graph_invalidate closes matching open graph facts
+
+Graph tools require a configured graph. Adding the same triple again without
+valid_until makes it current again.
 """
 
 from typing import TYPE_CHECKING

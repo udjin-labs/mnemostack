@@ -230,7 +230,7 @@ Not the best fit if you only need a single call to `text-embedding-3-small` + co
 - 🌍 **Unicode-aware entity resolution** — Memgraph retriever probes by `telegram_id`, handle, and precomputed `name_lower` so non-ASCII names match correctly (Memgraph's `toLower()` lower-cases ASCII only).
 - 📥 **Streaming `Ingestor` API** — batched, idempotent, LRU-cached ingest from any Python code. Lazy iterator means large corpora ingest with bounded memory. Same `(source, offset, text)` → same deterministic UUID-shaped content id, so re-runs are no-ops.
 - 📝 **Markdown indexer** — `mnemostack index-markdown <dir>` indexes a folder of markdown with structure: YAML frontmatter → payload filters, header-aware chunking with heading paths, and `[[wikilinks]]` / `[text](note.md)` → `File -[LINKS_TO]-> File` graph edges (with a Memgraph URI). Generic for any markdown folder; Obsidian vaults work as a side effect. Depends only on the already-present `pyyaml`.
-- 🌐 **HTTP API** (optional) — `pip install 'mnemostack[server]'` gives you `/recall`, `/answer`, the write/lifecycle surface (`POST`/`GET`/`DELETE /memories`, `/invalidate`, `/triples`), `/health`, `/docs`, plus `/metrics` in Prometheus text format. See the HTTP server section below.
+- 🌐 **HTTP API** (optional) — `pip install 'mnemostack[server]'` gives you `/recall`, `/answer`, the write/lifecycle surface (`POST`/`GET`/`DELETE /memories`, `/invalidate`, `/triples`, `/triples/invalidate`), `/health`, `/docs`, plus `/metrics` in Prometheus text format. See the HTTP server section below.
 - 🔌 **Pluggable embeddings** — Gemini, Ollama, or HuggingFace (local GPU), via provider registry
 - 🤖 **Pluggable LLM** — Gemini Flash / Ollama for answer generation and reranking
 - 📚 **Temporal knowledge graph** — facts have `valid_from`/`valid_until`, query point-in-time state; graph resurrection stage recovers evicted-but-relevant memories.
@@ -727,6 +727,7 @@ Endpoints:
 | `DELETE` | `/memories` | Irreversible erasure by id list or `source` — `write` |
 | `POST` | `/invalidate` | Non-destructive retraction by id list or `source` — `write` |
 | `POST` | `/triples` | Write knowledge-graph facts — `write` |
+| `POST` | `/triples/invalidate` | Retract one graph triple with `write` scope |
 | `GET`  | `/metrics` | Prometheus scrape endpoint (counters + summary histograms) |
 | `GET`  | `/docs`    | Interactive OpenAPI UI |
 
@@ -789,7 +790,7 @@ curl -s http://localhost:8000/recall \
     -d '{"query":"..."}'                                  # or: Authorization: Bearer msk_...
 ```
 
-The **tenant is resolved from the key** (a client can't assert another's), enforced across the vector store, the tenant-scoped knowledge graph, and per-tenant learning state — so it's a real authorization boundary, unlike the caller-supplied `filters` above. `/recall`, `/answer` and `GET /memories` require `read`; `/feedback`, `POST`/`DELETE /memories`, `/invalidate` and `/triples` require `write`; a missing/invalid key is `401`, insufficient scope `403`. Cap each tenant with `mnemostack quota set --tenant <id> --max-points N --max-rps R` (storage enforced at ingest, rate on the HTTP surface → `429`). The operator endpoints (`/health`, `/healthz`, `/readyz`, `/status`, `/metrics`) stay reachable without a key; under `--auth`, `/metrics` shows tenant labels only to an `admin` key. Protect them at your proxy if sensitive. Auth is **off by default**; you can still front the server with your own reverse proxy (nginx, Caddy, Traefik) either way. See [`docs/deployment.md`](https://github.com/udjin-labs/mnemostack/blob/main/docs/deployment.md) and [`docs/api-stability.md`](https://github.com/udjin-labs/mnemostack/blob/main/docs/api-stability.md).
+The **tenant is resolved from the key** (a client can't assert another's), enforced across the vector store, the tenant-scoped knowledge graph, and per-tenant learning state — so it's a real authorization boundary, unlike the caller-supplied `filters` above. `/recall`, `/answer` and `GET /memories` require `read`; `/feedback`, `POST`/`DELETE /memories`, `/invalidate`, `/triples`, and `/triples/invalidate` require `write`; a missing/invalid key is `401`, insufficient scope `403`. Cap each tenant with `mnemostack quota set --tenant <id> --max-points N --max-rps R` (storage enforced at ingest, rate on the HTTP surface → `429`). The operator endpoints (`/health`, `/healthz`, `/readyz`, `/status`, `/metrics`) stay reachable without a key; under `--auth`, `/metrics` shows tenant labels only to an `admin` key. Protect them at your proxy if sensitive. Auth is **off by default**; you can still front the server with your own reverse proxy (nginx, Caddy, Traefik) either way. See [`docs/deployment.md`](https://github.com/udjin-labs/mnemostack/blob/main/docs/deployment.md) and [`docs/api-stability.md`](https://github.com/udjin-labs/mnemostack/blob/main/docs/api-stability.md).
 
 ### Knowledge graph (optional)
 
@@ -808,6 +809,10 @@ Current graph facts use the explicit `valid_until="current"` marker. If you
 created graph data with an older release, run
 `mnemostack graph-migrate-current --dry-run` first, then
 `mnemostack graph-migrate-current` to backfill legacy `NULL` markers.
+
+Use `POST /triples/invalidate` or `mnemostack_graph_invalidate` to close matching
+open facts. Adding the same triple again without `valid_until` makes it current
+again.
 
 The apply command also creates the Memgraph indexes that the writes of triples and
 file links use: `Entity(name)`, `File(name)` and `File(name_lower)`. A statement the
@@ -836,7 +841,9 @@ Add the entry below to your Claude Desktop config file:
 }
 ```
 
-Claude will then be able to call `mnemostack_search`, `mnemostack_answer`, and graph tools.
+Claude can call `mnemostack_search` and `mnemostack_answer`. With a configured
+graph, Claude can also call `mnemostack_graph_query`,
+`mnemostack_graph_add_triple`, and `mnemostack_graph_invalidate`.
 
 ### Custom embedding provider
 

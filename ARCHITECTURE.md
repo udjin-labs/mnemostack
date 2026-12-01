@@ -131,6 +131,10 @@ Expose mnemostack tools over Model Context Protocol so LLM clients (Claude Deskt
 - `mnemostack_feedback(hit_id, signal, query, ...)` — explicit feedback into the stateful pipeline (Q-learning + inhibition-of-return)
 - `mnemostack_graph_query(subject, predicate, obj, as_of)` — point-in-time graph query *(only registered when `--memgraph-uri` is set)*
 - `mnemostack_graph_add_triple(subject, predicate, obj, valid_from, valid_until)` *(only registered when `--memgraph-uri` is set)*
+- `mnemostack_graph_invalidate(subject, predicate, obj, valid_until)` closes open graph facts *(only registered when the graph is configured)*.
+
+`POST /triples/invalidate` exposes the same operation over HTTP. Adding the
+same triple again without `valid_until` makes it current again.
 
 Tool signatures above are abbreviated; optional arguments and auth requirements
 are defined by the server schema. Graph tools are conditional. MCP is one
