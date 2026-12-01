@@ -15,7 +15,7 @@ from mnemostack.recall import AnswerGenerator, RecallResult
 from mnemostack.recall.tokens import estimate_tokens
 
 WITNESS = "Evidence: violet key."
-TEXT = "Background. " * 45 + WITNESS
+TEXT = "Background. " * 110 + WITNESS
 
 
 def memory(text=TEXT, rid=1, **payload):
@@ -111,14 +111,42 @@ def test_invalid_budget_fails_before_provider(wire, budget):
     assert not bodies
 
 
-def test_none_keeps_legacy_preview_and_max_memories(wire):
+def test_none_limits_preview_and_max_memories(wire):
     llm, bodies, _ = wire
     huge = memory("z" * 100_000 + WITNESS)
     generator(llm, max_memories=1).generate("lookup", [huge, memory(rid=2)], token_budget=None)
-    assert "z" * 400 in bodies[0]["prompt"]
-    assert "z" * 401 not in bodies[0]["prompt"]
+    assert "z" * 1200 in bodies[0]["prompt"]
+    assert "z" * 1201 not in bodies[0]["prompt"]
     assert WITNESS not in bodies[0]["prompt"] and "[2]" not in bodies[0]["prompt"]
-    assert AnswerGenerator._format_context([huge]).endswith("z" * 400)
+    context = AnswerGenerator._format_context([huge])
+    assert context.endswith("z" * 400)
+    assert "z" * 401 not in context
+
+
+@pytest.mark.parametrize("retry", ["inference", "expansion"])
+def test_none_keeps_later_evidence_in_main_prompt_and_limits_retry(wire, monkeypatch, retry):
+    llm, bodies, replies = wire
+    replies.append("Not in memory.\nCONFIDENCE: 0.1")
+    background = "Background. " * 45
+    fresh = memory("z" * 1201, rid=2)
+
+    def recall(*a, **kw):
+        return [fresh]
+
+    embedding = SimpleNamespace(embed_queries=lambda xs: [[1.0] for _ in xs],
+                                embed_documents=lambda xs: [[1.0] for _ in xs])
+    recaller = SimpleNamespace(recall=recall, search_many=recall, embedding=embedding)
+    gen = generator(llm, recaller=recaller, retry_with_expansion=retry == "expansion", expansion_llm=llm)
+    if retry == "inference":
+        monkeypatch.setattr("mnemostack.recall.answer.decompose_query", lambda *a: ["subquery"])
+    else:
+        replies.append("first rephrase\nsecond rephrase\nhypothetical answer")
+    gen.generate("lookup", [memory(background + WITNESS)], category="inference", token_budget=None)
+
+    assert len(bodies) == (3 if retry == "expansion" else 2)
+    assert WITNESS in bodies[0]["prompt"]
+    assert "z" * 400 in bodies[-1]["prompt"]
+    assert "z" * 401 not in bodies[-1]["prompt"]
 
 
 def test_oversized_budgeted_record_is_not_partially_rendered(wire):
@@ -164,6 +192,21 @@ async def test_async_shared_generator_does_not_leak_budget_state(wire):
     finite = next(b for b in bodies if "QUESTION: finite" in b["prompt"])
     unbounded = next(b for b in bodies if "QUESTION: unbounded" in b["prompt"])
     assert WITNESS in finite["prompt"] and WITNESS not in unbounded["prompt"]
+
+
+def test_none_limits_list_extraction_batch_and_fallback_previews(wire):
+    llm, bodies, replies = wire
+    replies.append("not JSON")
+    generator(llm, list_extract_mode=True).generate(
+        "lookup", [memory("z" * 1201)], category="list",
+    )
+
+    assert len(bodies) == 2
+    batch, fallback = (body["prompt"] for body in bodies)
+    assert "z" * 400 in batch
+    assert "z" * 401 not in batch
+    assert "z" * 400 in fallback
+    assert "z" * 401 not in fallback
 
 
 @pytest.mark.parametrize("mode", ["verbatim", "llm", "empty", "invalid"])

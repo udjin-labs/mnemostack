@@ -52,6 +52,10 @@ surfaces, not a promise that every bare SDK call enables every feature.
 - `token_budget` cuts the ranked memory-text prefix using the token counter
   (a heuristic by default, replaceable in the SDK). It does not cap the complete
   LLM prompt, generation, or total request cost. CLI tiers instead shape previews.
+- Without a `token_budget`, the main answer prompt shows up to 1,200 characters
+  of each memory. Retries and list extraction show up to 400 characters per
+  memory. With a budget, these prompts show the selected memories in full.
+  The specificity step always shows at most 500 characters per memory.
 
 MCP is useful when an agent speaks that protocol. An application can use HTTP,
 CLI, or Python without MCP, and the [OpenClaw companion](../openclaw-plugin/README.md)
