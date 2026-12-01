@@ -104,6 +104,13 @@ installed. It needs no API key and no Qdrant.
 
 ```bash
 bash benchmarks/download_locomo.sh
+echo "79fa87e90f04081343b8c8debecb80a9a6842b76a7aa537dc9fdf651ea698ff4  benchmarks/datasets/locomo10.json" | sha256sum -c -
+```
+
+Stop if the check does not print `OK`. The download script gets the latest
+upstream file and keeps an existing one, so the dataset can differ.
+
+```bash
 cd benchmarks/locomo-answers
 gunzip -k results.jsonl.gz ledger.jsonl.gz
 mkdir -p src-3.6.0
@@ -127,6 +134,13 @@ if they are higher, the real cost can be above $8.
 
 ```bash
 bash benchmarks/download_locomo.sh
+echo "79fa87e90f04081343b8c8debecb80a9a6842b76a7aa537dc9fdf651ea698ff4  benchmarks/datasets/locomo10.json" | sha256sum -c -
+```
+
+Stop here if the check does not print `OK`. With another dataset, the paid run
+is not a repeat of this test.
+
+```bash
 mkdir -p benchmarks/locomo-answers-rerun/src-3.6.0
 cp benchmarks/locomo-answers/locomo_answers.py benchmarks/locomo-answers-rerun/
 cd benchmarks/locomo-answers-rerun
@@ -167,8 +181,10 @@ pilot used 8 workers, and the full run used 16.
     errors in the 289 questions per setup without this tag.
   - The script does not track searches that the answer generator starts itself.
   The script is not changed, because its hash is part of every record. In a new
-  run, the `degraded` tags cannot show these errors either. Turn logging on to
-  see the errors of the temporal retriever.
+  run, the `degraded` tags cannot show these errors either. To see the
+  errors of the temporal retriever, turn logging on in the script. This changes
+  the settings hash. The logs can contain error text from the model provider, so
+  check them before you share them.
 - The partial counts in `result.md` include 2 answers per setup that the judge
   also marked as correct. Without them, the counts are 361 for A and 350 for B.
   This does not affect the strict counts, the p values or the result.
