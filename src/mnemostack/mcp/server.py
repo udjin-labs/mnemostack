@@ -1,7 +1,7 @@
 """MCP server implementation — exposes mnemostack tools via MCP protocol.
 
 Design notes:
-- Components are lazy: graph_query tools register only if Memgraph is configured
+- Components are lazy. Graph tools register only if Memgraph is configured.
 - Tool names prefixed with `mnemostack_` to avoid collision with other MCP tools
 - All tools accept JSON-serializable args and return JSON-serializable output
 - Errors are returned as structured error objects, not exceptions
@@ -13,7 +13,8 @@ import logging
 import os
 import sys
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
+from datetime import datetime, timezone
 from typing import Annotated, Any
 
 try:
@@ -51,6 +52,7 @@ from ..ingest import (
     validate_remote_invalidate,
     validate_remote_item,
     validate_remote_triple,
+    validate_remote_triple_invalidation,
 )
 from ..llm import get_llm
 from ..quotas import QuotaExceededError
@@ -1455,13 +1457,59 @@ def build_server(
                 # error_kind on every failure shape, mirroring remember.
                 return {"ok": False, "error": _error_text(e, transport), "error_kind": "error"}
 
+        @mcp.tool()
+        def mnemostack_graph_invalidate(
+            subject: str,
+            predicate: str,
+            obj: str,
+            valid_until: str | None = None,
+        ) -> dict:
+            """Retract one graph triple by closing matching open facts.
+
+            valid_until is an ISO-8601 end time and defaults to now in UTC.
+            Adding the same triple again without valid_until makes it current again.
+            """
+            try:
+                try:
+                    tenant = _tenant_of(_authorize("write"))
+                except _AuthError as e:
+                    return {"ok": False, "error": _error_text(e, transport), "error_kind": "unauthorized"}
+                problem = validate_remote_triple_invalidation(subject, predicate, obj, valid_until)
+                if problem:
+                    return {"ok": False, "error": problem, "error_kind": "invalid_argument"}
+                ended = valid_until or datetime.now(timezone.utc).isoformat()
+                from ..graph.factory import make_graph_store
+
+                gs = make_graph_store(
+                    memgraph_uri,
+                    timeout=graph_timeout,
+                    user=graph_user,
+                    password=graph_password,
+                    database=graph_database,
+                )
+                try:
+                    closed = gs.invalidate(subject, predicate, obj, ended, tenant=tenant)
+                finally:
+                    try:
+                        gs.close()
+                    except Exception as e:  # noqa: BLE001
+                        log.debug("Graph store close failed: %s", type(e).__name__)
+                return {"ok": True, "closed": closed}
+            except Exception as e:  # noqa: BLE001
+                return {"ok": False, "error": _error_text(e, transport), "error_kind": "error"}
+
     if secret_policy == "block":
         from fastmcp.server.middleware import Middleware
         from fastmcp.tools import ToolResult
 
         class _SecretIngressMiddleware(Middleware):
             async def on_call_tool(self, context: Any, call_next: Any) -> Any:
-                if context.message.name in ("mnemostack_remember", "mnemostack_graph_add_triple"):
+                name = context.message.name
+                if name in (
+                    "mnemostack_remember",
+                    "mnemostack_graph_add_triple",
+                    "mnemostack_graph_invalidate",
+                ):
                     # Check before FastMCP validates arguments: validation errors
                     # otherwise echo raw values into framework logs/responses.
                     try:
@@ -1470,12 +1518,27 @@ def build_server(
                         return ToolResult(structured_content={
                             "ok": False, "error": str(exc), "error_kind": "unauthorized",
                         })
-                    try:
-                        ingest_policy.check(context.message.arguments)
-                    except IngestPolicyError as exc:
-                        return ToolResult(structured_content={
-                            "ok": False, "error": str(exc), "error_kind": "ingest_policy",
-                        })
+                    arguments = context.message.arguments
+                    if name == "mnemostack_graph_invalidate":
+                        if (
+                            not isinstance(arguments, Mapping)
+                            or arguments.keys() - {"subject", "predicate", "obj", "valid_until"}
+                            or any(not isinstance(arguments.get(key), str)
+                                   for key in ("subject", "predicate", "obj"))
+                            or not isinstance(arguments.get("valid_until"), (str, type(None)))
+                        ):
+                            return ToolResult(structured_content={
+                                "ok": False,
+                                "error": "invalid tool arguments",
+                                "error_kind": "invalid_argument",
+                            })
+                    else:
+                        try:
+                            ingest_policy.check(arguments)
+                        except IngestPolicyError as exc:
+                            return ToolResult(structured_content={
+                                "ok": False, "error": str(exc), "error_kind": "ingest_policy",
+                            })
                 return await call_next(context)
 
         mcp.add_middleware(_SecretIngressMiddleware())

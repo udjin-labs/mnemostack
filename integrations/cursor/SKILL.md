@@ -43,8 +43,9 @@ Open the Cursor chat and ask:
 
 > What MCP tools do you have from mnemostack?
 
-Expected: `health`, `search`, `answer`, `feedback`, `resolve`, `invalidate`, `remember` (and `graph_query` plus
-`graph_add_triple` if a Memgraph URI was set).
+You should see `health`, `search`, `answer`, `feedback`, `resolve`, `invalidate`,
+and `remember`. If a Memgraph URI was set, you should also see `graph_query`,
+`graph_add_triple`, and `graph_invalidate`.
 
 Quick smoke test:
 

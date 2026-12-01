@@ -685,6 +685,28 @@ def validate_remote_triple(
     return None
 
 
+def validate_remote_triple_invalidation(
+    subject: str,
+    predicate: str,
+    obj: str,
+    valid_until: str | None,
+) -> str | None:
+    """First violated constraint of one remote graph retraction, or None."""
+    if valid_until == "current":
+        return "valid_until must be ISO-8601"
+    problem = validate_remote_triple(subject, predicate, obj, None, valid_until)
+    if problem:
+        return problem.removesuffix(" or 'current'")
+    if valid_until is not None:
+        from mnemostack.recall.validity import to_utc_iso
+
+        try:
+            to_utc_iso(valid_until)
+        except OverflowError:
+            return "valid_until must be ISO-8601"
+    return None
+
+
 #: Cap for one remote lifecycle request (invalidate / hard delete). Ids are
 #: cheap to validate but every one costs a store round-trip in the ownership
 #: check — bounded like every other remote request.

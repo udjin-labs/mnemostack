@@ -37,6 +37,7 @@ def test_build_server_without_memgraph_skips_graph_tools():
     names = _list_tool_names(mcp)
     assert "mnemostack_graph_query" not in names
     assert "mnemostack_graph_add_triple" not in names
+    assert "mnemostack_graph_invalidate" not in names
 
 
 def test_build_server_with_memgraph_adds_graph_tools():
@@ -48,6 +49,7 @@ def test_build_server_with_memgraph_adds_graph_tools():
     names = _list_tool_names(mcp)
     assert "mnemostack_graph_query" in names
     assert "mnemostack_graph_add_triple" in names
+    assert "mnemostack_graph_invalidate" in names
 
 
 def test_mcp_search_strips_internal_vector_floor_payload(monkeypatch):
@@ -975,7 +977,10 @@ def test_mcp_invalidate_pre_bootstrap_is_zero_not_error(monkeypatch):
 # --- service-key auth (multi-tenant) ---
 
 
-def _auth_mcp(tmp_path, monkeypatch, *, scopes="read", tenant="alpha", rec=None, memgraph=None):
+def _auth_mcp(
+    tmp_path, monkeypatch, *, scopes="read", tenant="alpha", rec=None, memgraph=None,
+    secret_policy="off",
+):
     import mnemostack.mcp.server as srv
     from mnemostack.auth import FileKeyStore
 
@@ -1004,6 +1009,7 @@ def _auth_mcp(tmp_path, monkeypatch, *, scopes="read", tenant="alpha", rec=None,
         auth_enabled=True,
         api_key=key,
         keys_file=str(ks),
+        secret_policy=secret_policy,
     )
 
 
@@ -1125,6 +1131,120 @@ def test_mcp_graph_add_triple_needs_write_scope(tmp_path, monkeypatch):
         )
     )
     assert w.structured_content["ok"] is False and "scope" in w.structured_content["error"]
+
+
+@pytest.mark.parametrize("secret_policy", ["off", "block"])
+def test_mcp_graph_invalidate_needs_write_scope(tmp_path, monkeypatch, secret_policy):
+    import mnemostack.graph.factory as gf
+
+    graph = MagicMock()
+    monkeypatch.setattr(gf, "make_graph_store", lambda *a, **k: graph)
+    mcp = _auth_mcp(tmp_path, monkeypatch, scopes="read", memgraph="bolt://x",
+                    secret_policy=secret_policy)
+    subject = ["a"] if secret_policy == "block" else "a"
+    result = asyncio.run(mcp.call_tool(
+        "mnemostack_graph_invalidate", {"subject": subject, "predicate": "P", "obj": "b"},
+    )).structured_content
+    assert result["ok"] is False and result["error_kind"] == "unauthorized"
+    graph.invalidate.assert_not_called()
+
+
+@pytest.mark.parametrize("auth_enabled", [True, False])
+def test_mcp_graph_invalidate_passes_tenant_and_allows_secret(tmp_path, monkeypatch, auth_enabled):
+    import mnemostack.graph.factory as gf
+
+    graph = MagicMock()
+    graph.invalidate.return_value = 1
+    monkeypatch.setattr(gf, "make_graph_store", lambda *a, **k: graph)
+    if auth_enabled:
+        mcp = _auth_mcp(tmp_path, monkeypatch, scopes="write", tenant="acme", memgraph="bolt://x",
+                        secret_policy="block")
+    else:
+        mcp = build_server(memgraph_uri="bolt://x", auth_enabled=False, default_tenant="acme",
+                           secret_policy="block")
+    token = "gh" + "p_" + "test" + "Ab7cDe9f" * 4
+    result = asyncio.run(mcp.call_tool(
+        "mnemostack_graph_invalidate",
+        {"subject": token, "predicate": "P", "obj": "b", "valid_until": "2026-01-01"},
+    )).structured_content
+    assert result == {"ok": True, "closed": 1}
+    graph.invalidate.assert_called_once_with(token, "P", "b", "2026-01-01", tenant="acme")
+
+
+@pytest.mark.parametrize("wrong_name", [False, True])
+def test_mcp_graph_invalidate_rejects_malformed_arguments(tmp_path, monkeypatch, caplog, wrong_name):
+    import mnemostack.graph.factory as gf
+
+    make_store = MagicMock()
+    monkeypatch.setattr(gf, "make_graph_store", make_store)
+    mcp = _auth_mcp(tmp_path, monkeypatch, scopes="write", memgraph="bolt://x",
+                    secret_policy="block")
+    token = "gh" + "p_" + "test" + "Ab7cDe9f" * 4
+    arguments = {"predicate": "P", "obj": "b"}
+    if wrong_name:
+        arguments.update(subject="a", wrong_argument=token)
+    else:
+        arguments["subject"] = [token]
+    with caplog.at_level("DEBUG"):
+        result = asyncio.run(mcp.call_tool("mnemostack_graph_invalidate", arguments))
+    assert result.structured_content == {
+        "ok": False, "error": "invalid tool arguments", "error_kind": "invalid_argument",
+    }
+    assert token not in str(result)
+    assert token not in caplog.text
+    make_store.assert_not_called()
+
+
+@pytest.mark.parametrize("invalid", [
+    {"subject": " "}, {"valid_until": "bad date"}, {"valid_until": "current"},
+    {"valid_until": "9999-12-31T23:59:59-01:00"},
+    {"valid_until": "0001-01-01T00:00:00+01:00"},
+])
+def test_mcp_graph_invalidate_rejects_invalid_fields(tmp_path, monkeypatch, invalid):
+    import mnemostack.graph.factory as gf
+
+    graph = MagicMock()
+    monkeypatch.setattr(gf, "make_graph_store", lambda *a, **k: graph)
+    mcp = _auth_mcp(tmp_path, monkeypatch, scopes="write", memgraph="bolt://x")
+    result = asyncio.run(mcp.call_tool(
+        "mnemostack_graph_invalidate", {"subject": "a", "predicate": "P", "obj": "b", **invalid},
+    )).structured_content
+    assert result["ok"] is False and result["error_kind"] == "invalid_argument"
+    if "valid_until" in invalid:
+        assert result["error"] == "valid_until must be ISO-8601"
+    graph.invalidate.assert_not_called()
+
+
+def test_mcp_graph_invalidate_closes_store_on_failure(tmp_path, monkeypatch):
+    import mnemostack.graph.factory as gf
+
+    graph = MagicMock()
+    graph.invalidate.side_effect = RuntimeError("graph failed")
+    monkeypatch.setattr(gf, "make_graph_store", lambda *a, **k: graph)
+    mcp = _auth_mcp(tmp_path, monkeypatch, scopes="write", memgraph="bolt://x")
+    result = asyncio.run(mcp.call_tool(
+        "mnemostack_graph_invalidate", {"subject": "a", "predicate": "P", "obj": "b"},
+    )).structured_content
+    assert result["ok"] is False and result["error_kind"] == "error"
+    graph.close.assert_called_once_with()
+
+
+def test_mcp_graph_invalidate_succeeds_when_close_fails(tmp_path, monkeypatch, caplog):
+    import mnemostack.graph.factory as gf
+
+    private_message = "private graph store close details"
+    graph = MagicMock()
+    graph.invalidate.return_value = 1
+    graph.close.side_effect = RuntimeError(private_message)
+    monkeypatch.setattr(gf, "make_graph_store", lambda *a, **k: graph)
+    mcp = _auth_mcp(tmp_path, monkeypatch, scopes="write", memgraph="bolt://x")
+    with caplog.at_level("DEBUG"):
+        result = asyncio.run(mcp.call_tool(
+            "mnemostack_graph_invalidate", {"subject": "a", "predicate": "P", "obj": "b"},
+        ))
+    assert result.structured_content == {"ok": True, "closed": 1}
+    assert private_message not in str(result)
+    assert private_message not in caplog.text
 
 
 def test_mcp_auth_recall_pipeline_keeps_scoped_graph(tmp_path, monkeypatch):
