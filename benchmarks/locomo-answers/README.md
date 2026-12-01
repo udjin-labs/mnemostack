@@ -158,12 +158,20 @@ pilot used 8 workers, and the full run used 16.
 - The judge's reasons and full replies were not saved. Without the generated
   answers, nobody can check the verdicts by judging the same answers again.
 - The script rejects an answer when the reranker fails, but not when a retriever
-  fails and the search continues without it. This did not happen in the main
-  searches of this run: in all 3,080 of them (1,540 questions in two setups), the
-  only tag in `degraded` is `temporal:no_parse`, which means that the question has
-  no date. The script does not track searches that the answer generator starts
-  itself. The script is not changed, because its hash is part of every record.
-  For a new run, check the `degraded` tags before you use the result.
+  fails and the search continues without it. In the 3,080 main searches (1,540
+  questions in two setups), `degraded` has no failure tag. Its only tag is
+  `temporal:no_parse`, which means that the temporal retriever found no time
+  expression in the question. This does not prove that every retriever worked:
+  - The temporal retriever of 3.6.0 catches its own store errors and only logs
+    them, and the script turned logging off. The records cannot rule out such
+    errors in the 289 questions per setup without this tag.
+  - The script does not track searches that the answer generator starts itself.
+  The script is not changed, because its hash is part of every record. In a new
+  run, the `degraded` tags cannot show these errors either. Turn logging on to
+  see the errors of the temporal retriever.
+- The partial counts in `result.md` include 2 answers per setup that the judge
+  also marked as correct. Without them, the counts are 361 for A and 350 for B.
+  This does not affect the strict counts, the p values or the result.
 - The per-arm times in the records are not a fair speed comparison. A always
   ran before B, and the questions ran in parallel.
 - The result cannot be compared with the 82.9% in the main README. That run
