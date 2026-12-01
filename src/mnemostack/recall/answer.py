@@ -27,6 +27,11 @@ from .trace import ChildTrace, RecallTrace
 
 logger = logging.getLogger(__name__)
 
+# Default per-memory preview for unbudgeted prompts.
+_MEMORY_PREVIEW_CHARS = 400
+# Per-memory preview for the unbudgeted main answer prompt.
+_MAIN_ANSWER_PREVIEW_CHARS = 1200
+
 
 def _expired(trace: RecallTrace | None) -> bool:
     if (
@@ -592,9 +597,10 @@ class AnswerGenerator:
         `apply_token_budget` for the trimming contract).
 
         With a finite budget, selected memory text is rendered in full.
-        With `None`, the historical 400-character per-memory preview remains
-        to bound unbudgeted records. A caller that already trimmed memories
-        must still pass its budget here to enable full-text rendering.
+        Without a budget, the main answer prompt shows up to 1,200 characters
+        of each memory. Retries and list extraction show up to 400. A caller
+        that already trimmed memories must still pass its budget here to
+        enable full-text rendering.
         The default token counter is heuristic. Metadata, query, instructions,
         and output tokens are not included; callers must reserve provider
         context space for them. This is not a model-input size guarantee.
@@ -673,6 +679,7 @@ class AnswerGenerator:
                 memories=memories[: self.max_memories],
                 prompt_template=prompt_template,
                 budgeted_context=token_budget is not None,
+                preview_chars=_MAIN_ANSWER_PREVIEW_CHARS,
                 **trace_kw,
             )
 
@@ -874,6 +881,7 @@ class AnswerGenerator:
             memories=merged_memories[: self.max_memories],
             prompt_template=prompt_template,
             budgeted_context=token_budget is not None,
+            preview_chars=_MEMORY_PREVIEW_CHARS,
             **trace_kw,
         )
         if retry_answer.ok:
@@ -971,6 +979,7 @@ class AnswerGenerator:
             memories=merged_memories[: self.max_memories],
             prompt_template=prompt_template,
             budgeted_context=token_budget is not None,
+            preview_chars=_MEMORY_PREVIEW_CHARS,
             **trace_kw,
         )
         if (
@@ -1275,6 +1284,7 @@ class AnswerGenerator:
             memories=memories[: self.max_memories],
             prompt_template=self.prompt_overrides.get("list", self._builtin_prompts["list"]),
             budgeted_context=budgeted_context,
+            preview_chars=_MEMORY_PREVIEW_CHARS,
             **trace_kw,
         )
         if answer.ok:
@@ -1288,11 +1298,13 @@ class AnswerGenerator:
         prompt_template: str,
         *,
         budgeted_context: bool = False,
+        preview_chars: int = _MEMORY_PREVIEW_CHARS,
         trace: RecallTrace | None = None,
     ) -> Answer:
         context = self._format_context(
             memories, self.context_fields, self.timestamp_key, self.timestamp_format,
             budgeted_context=budgeted_context,
+            preview_chars=preview_chars,
         )
         prompt = prompt_template.format(
             context=context,
@@ -1340,12 +1352,14 @@ class AnswerGenerator:
         timestamp_format: str = "iso",
         *,
         budgeted_context: bool = False,
+        preview_chars: int = _MEMORY_PREVIEW_CHARS,
     ) -> str:
-        """Render already selected text, preserving the unbudgeted preview.
+        """Render already selected memory text.
 
         Internal callers enable full text only after applying a finite
-        memory-text budget. Direct/custom callers default to the historical
-        preview; this helper itself does not perform budget selection.
+        memory-text budget. Without a budget, the main answer prompt shows
+        up to 1,200 characters of each memory. Retries and list extraction
+        show up to 400. This helper itself does not perform budget selection.
         """
         from .validity import numeric_unit_for
 
@@ -1354,7 +1368,7 @@ class AnswerGenerator:
         for i, m in enumerate(memories, 1):
             text = m.text.strip().replace("\n", " ")
             if not budgeted_context:
-                text = text[:400]
+                text = text[:preview_chars]
             source = m.payload.get("source", "")
             ts = m.payload.get(timestamp_key)
             prefix = f"[{i}]"

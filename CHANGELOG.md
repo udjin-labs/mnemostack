@@ -19,6 +19,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `benchmarks/locomo-rejudge/` has its answers judged again by a stronger model.
 
 ### Changed
+- Without a `token_budget`, the preview in the main answer prompt increases
+  from 400 to 1,200 characters per memory. Retries and list extraction keep
+  the 400-character limit. Prompts can be larger and cost more, and the answer
+  provider gets more text from each memory. Set a `token_budget` to limit the
+  total memory text. For local models, check that the context size fits the
+  larger prompts.
 - License the OpenClaw plugin under Apache-2.0. This change does not affect
   the licence of versions already published.
 
