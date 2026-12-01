@@ -219,3 +219,70 @@ def test_tenant_isolation_live(store):
     assert s.invalidate(subj, "OWNS", obj, ended="2024-06-30", tenant=f"{ns}-A") == 1
     assert s.query_triples(subject=subj, tenant=f"{ns}-A")[0].valid_until == "2024-06-30"
     assert s.query_triples(subject=subj, tenant=f"{ns}-B")[0].valid_until == "current"
+
+
+@pytest.mark.parametrize("tenant_suffix", [None, "A"])
+def test_keep_closed_and_restore_live(store, tenant_suffix):
+    s, ns = store
+    subject, obj = f"{ns}-alice", f"{ns}-project"
+    tenant = f"{ns}-{tenant_suffix}" if tenant_suffix else None
+    fact = dict(
+        subject=subject, predicate="OWNS", obj=obj, subject_label=TEST_LABEL,
+        obj_label=TEST_LABEL, tenant=tenant,
+    )
+    assert s.add_triple(**fact, keep_closed=True, properties={"revision": 1}) is False
+    assert s.add_triple(
+        **fact, keep_closed=True, properties={"revision": 2}, valid_until="2026-01-01",
+    ) is False
+    for end in (None, "2027-01-01"):
+        assert s.add_triple(
+            **fact, keep_closed=True, properties={"revision": 3}, valid_until=end,
+        ) is True
+    (closed,) = s.query_triples(subject=subject, tenant=tenant)
+    assert (closed.valid_until, closed.properties["revision"]) == ("2026-01-01", 2)
+    assert s.add_triple(**fact, keep_closed=False) is None
+    (reopened,) = s.query_triples(subject=subject, tenant=tenant)
+    assert reopened.valid_until == "current"
+
+
+def test_keep_closed_batch_and_tenant_isolation_live(store):
+    s, ns = store
+    subject, obj = f"{ns}-alice", f"{ns}-project"
+    fact = dict(
+        subject=subject, predicate="OWNS", obj=obj,
+        subject_label=TEST_LABEL, obj_label=TEST_LABEL,
+    )
+    a, b = f"{ns}-A", f"{ns}-B"
+    s.add_triple(**fact, tenant=a, valid_until="2026-01-01")
+    s.add_triple(**fact, tenant=b, valid_until="2026-02-01")
+    kept = []
+    assert s.add_triples(
+        [
+            dict(fact, keep_closed=True),
+            dict(fact, tenant=a, keep_closed=True),
+            dict(fact, tenant=b, keep_closed=False),
+        ],
+        kept_closed=kept,
+    ) == [None, None, None]
+    assert kept == [False, True, False]
+    assert s.query_triples(subject=subject, tenant=a)[0].valid_until == "2026-01-01"
+    assert s.query_triples(subject=subject, tenant=b)[0].valid_until == "current"
+
+
+def test_keep_closed_handles_multiple_matched_edges_live(store):
+    s, ns = store
+    subject, obj = f"{ns}-alice", f"{ns}-project"
+    fact = dict(
+        subject=subject, predicate="OWNS", obj=obj, subject_label=TEST_LABEL, obj_label=TEST_LABEL,
+    )
+    s.add_triple(**fact, valid_until="2026-01-01")
+    with s.driver.session() as session:
+        session.run(
+            f"MATCH (s:{TEST_LABEL} {{name: $subject}}), (o:{TEST_LABEL} {{name: $obj}}) "
+            "CREATE (s)-[:OWNS]->(o)",
+            subject=subject, obj=obj,
+        ).consume()
+    assert s.add_triple(**fact, keep_closed=True, valid_until="2026-02-01") is True
+    assert sorted(
+        t.valid_until for t in s.query_triples(subject=subject)
+    ) == ["2026-01-01", "2026-02-01"]

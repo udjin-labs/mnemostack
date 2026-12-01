@@ -55,6 +55,7 @@ from mnemostack.config import (
     quantization_kwargs,
     resolve_text_search_mode,
     validate_arm_depth,
+    validate_on_retracted,
     validate_reranker_settings,
 )
 from mnemostack.embeddings import get_provider
@@ -290,8 +291,8 @@ class MemoryItemIn(BaseModel):
         max_length=REMOTE_MAX_SOURCE_CHARS,
         description=(
             "Logical origin (e.g. 'chat/2026-08-19'). With `offset` it forms "
-            "the deterministic id, so re-sending the same (source, offset, "
-            "text) is a no-cost duplicate, not a second copy."
+            "the deterministic id. Re-sending the same (source, offset, "
+            "text) reuses the stored vector."
         ),
     )
     offset: int = Field(
@@ -319,11 +320,13 @@ class MemoryItemIn(BaseModel):
 
 class MemoriesRequest(BaseModel):
     items: list[MemoryItemIn] = Field(..., min_length=1, max_length=REMOTE_MAX_ITEMS)
+    restore: bool = Field(False, description="Reactivate matching retracted memories in keep mode.")
 
 
 class MemoryResultOut(BaseModel):
     id: str = Field(description="Deterministic chunk id (also the /resolve handle).")
     status: Literal["stored", "duplicate", "failed"]
+    retraction: Literal["reactivated", "kept"] | None = None
     item: int = Field(
         description=(
             "Index of the request item this result came from — a `chunk: "
@@ -410,11 +413,13 @@ class TripleIn(BaseModel):
 
 class TriplesRequest(BaseModel):
     triples: list[TripleIn] = Field(..., min_length=1, max_length=REMOTE_MAX_ITEMS)
+    restore: bool = Field(False, description="Allow changing closed graph facts in keep mode.")
 
 
 class TripleResultOut(BaseModel):
     status: Literal["added", "failed"]
     error: str | None = None
+    kept_closed: bool = False
 
 
 class TriplesResponse(BaseModel):
@@ -934,9 +939,11 @@ class ServerConfig:
     arm_depth: int | None = None
     reranker_backend: str = "llm"
     decisions_model: str = DEFAULT_DECISIONS_MODEL
+    on_retracted: str = "reactivate"
 
     def __post_init__(self) -> None:
         SecretPolicy(self.secret_policy)
+        validate_on_retracted(self.on_retracted)
         validate_arm_depth(self.arm_depth)
         validate_reranker_settings(self.reranker_backend, self.decisions_model)
         if self.remote_window_size < 1:
@@ -1009,6 +1016,7 @@ class ServerConfig:
             resolve_roots=_resolve_roots_env(),
             secret_policy=cfg.ingest.secret_policy,
             remote_window_size=cfg.ingest.remote_window_size,
+            on_retracted=cfg.ingest.on_retracted,
         )
 
 
@@ -2140,8 +2148,8 @@ def build_app(config: ServerConfig | None = None) -> FastAPI:
         """Store memories for the caller's tenant (the remote write surface).
 
         Texts are embedded SERVER-side (clients need no provider key), ids
-        are deterministic from (source, offset, text) so retries and re-sent
-        content come back `duplicate` at zero embedding cost, and under
+        are deterministic from (source, offset, text) so re-sent content
+        reuses the stored vector, and under
         `--auth` everything lands stamped with the key's tenant — a client
         cannot write into another tenant. Work is bounded: request caps
         (items/text/metadata), the tenant's storage quota (507 when
@@ -2220,6 +2228,8 @@ def build_app(config: ServerConfig | None = None) -> FastAPI:
                 timestamp_format=cfg.timestamp_format,
                 secret_policy=cfg.secret_policy,
                 window_size=cfg.remote_window_size,
+                on_retracted=cfg.on_retracted,
+                restore=req.restore,
             )
         except IngestPolicyError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from None
@@ -2250,7 +2260,8 @@ def build_app(config: ServerConfig | None = None) -> FastAPI:
         return MemoriesResponse(
             results=[
                 MemoryResultOut(
-                    id=r.id, status=r.status, item=origin, offset=flat.offset
+                    id=r.id, status=r.status, item=origin, offset=flat.offset,
+                    retraction=r.retraction,
                 )
                 for r, origin, flat in zip(results, origins, flat_items, strict=True)
             ],
@@ -2334,25 +2345,31 @@ def build_app(config: ServerConfig | None = None) -> FastAPI:
             log.exception("triples endpoint: graph store unavailable")
             raise HTTPException(status_code=503, detail="graph unavailable") from exc
         results: list[TripleResultOut] = []
+        keep_closed = cfg.on_retracted == "keep" and not req.restore
+        kept_closed: list[bool] = []
         retire = True
         try:
-            errors = gs.add_triples(
-                [
-                    dict(
-                        subject=t.subject,
-                        predicate=t.predicate,
-                        obj=t.object,
-                        valid_from=t.valid_from,
-                        valid_until=t.valid_until,
-                        tenant=tenant,
-                    )
-                    for t in req.triples
-                ]
-            )
+            triples = [
+                dict(
+                    subject=t.subject,
+                    predicate=t.predicate,
+                    obj=t.object,
+                    valid_from=t.valid_from,
+                    valid_until=t.valid_until,
+                    tenant=tenant,
+                    keep_closed=keep_closed,
+                )
+                for t in req.triples
+            ]
+            if keep_closed:
+                errors = gs.add_triples(triples, kept_closed=kept_closed)
+            else:
+                errors = gs.add_triples(triples)
+                kept_closed = [False] * len(errors)
             retire = any(exc is not None for exc in errors)
-            for error in errors:
+            for error, kept in zip(errors, kept_closed, strict=True):
                 if error is None:
-                    results.append(TripleResultOut(status="added"))
+                    results.append(TripleResultOut(status="added", kept_closed=kept))
                 else:
                     log.warning("triples endpoint: add_triple failed: %s", error)
                     results.append(TripleResultOut(status="failed", error=type(error).__name__))
@@ -2378,7 +2395,8 @@ def build_app(config: ServerConfig | None = None) -> FastAPI:
         """Close matching open graph facts in the caller's tenant.
 
         The end time defaults to now in UTC. Adding the same triple again
-        without valid_until makes it current again.
+        without valid_until makes it current again. In keep mode, also set
+        restore=true.
         """
         problem = validate_remote_triple_invalidation(
             req.subject, req.predicate, req.object, req.valid_until
@@ -2533,8 +2551,8 @@ def build_app(config: ServerConfig | None = None) -> FastAPI:
         `include_invalidated` / point-in-time `as_of`. Under `--auth` only
         the key's tenant's points are touched — foreign or unknown ids are
         skipped, indistinguishably from missing ones (the response count
-        is not an existence oracle). Re-sending the same content to
-        `/memories` reactivates an invalidated memory.
+        is not an existence oracle). Re-sending the same content to `/memories`
+        reactivates the memory. In keep mode, also set restore=true.
 
         Source scope is FIRST-RETRACTION-WINS: a point this source already
         had invalidated keeps its current `invalidated_at` in

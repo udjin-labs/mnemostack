@@ -3984,6 +3984,7 @@ def build_parser(config_light: bool = False) -> argparse.ArgumentParser:
         _reranker_backend=cfg.recall.reranker_backend,
         _decisions_model=cfg.recall.decisions_model,
         _remote_window_size=cfg.ingest.remote_window_size,
+        _on_retracted=cfg.ingest.on_retracted,
     )
     sub = p.add_subparsers(dest="command", required=True)
 
@@ -5305,6 +5306,7 @@ def cmd_serve(args: argparse.Namespace) -> int:
         overall_deadline=getattr(args, "_overall_deadline", None),
         arm_depth=getattr(args, "_arm_depth", None),
         remote_window_size=getattr(args, "_remote_window_size", 1),
+        on_retracted=getattr(args, "_on_retracted", "reactivate"),
         rerank_mode=args.rerank_mode,
         reranker_backend=getattr(args, "_reranker_backend", "llm"),
         decisions_model=getattr(args, "_decisions_model", DEFAULT_DECISIONS_MODEL),
@@ -5538,6 +5540,7 @@ def cmd_mcp_serve(args: argparse.Namespace) -> int:
         overall_deadline=getattr(args, "_overall_deadline", None),
         arm_depth=getattr(args, "_arm_depth", None),
         remote_window_size=getattr(args, "_remote_window_size", 1),
+        on_retracted=getattr(args, "_on_retracted", "reactivate"),
         rerank_mode=args.rerank_mode,
         reranker_backend=getattr(args, "_reranker_backend", "llm"),
         decisions_model=getattr(args, "_decisions_model", DEFAULT_DECISIONS_MODEL),

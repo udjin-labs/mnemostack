@@ -632,7 +632,8 @@ an import, so the value cannot prove when the retraction happened.
 
 ### `mnemostack_remember`
 
-**Purpose:** Store a memory — the write counterpart of `mnemostack_search`. The text is embedded server-side and lands stamped with the process key's tenant, immediately recallable in the same scope. Ids are deterministic from `(source, offset, text)`: retrying or re-sending the same content returns `duplicate` (checked against the store) at zero embedding cost. Requires the `write` scope under auth.
+**Purpose.** Store a memory for the caller's tenant. The server embeds new
+text. Requires the `write` scope under auth.
 
 **Input parameters:**
 
@@ -645,20 +646,50 @@ an import, so the value cannot prove when the retraction happened.
 | `tags` | nullable `array<string>` | `null` | Optional tags stored in the payload. |
 | `metadata` | nullable `object` | `null` | Free payload fields, filterable at recall. Server-reserved keys (underscore-prefixed, structural ones like `tenant_id`/`source`, `tags`/`timestamp` — use their dedicated parameters — and the lifecycle marker `invalidated_at`, settable only through `mnemostack_invalidate`) are rejected. `valid_from`/`valid_until` are allowed but must be ISO-8601 (`current` allowed for `valid_until`); numbers must fit signed 64-bit integers and be finite; nesting depth is capped. |
 | `chunk` | `boolean` | `false` | Split a long document server-side into the fixed windows `mnemostack index` uses at its default `--chunk-size` (identical chunk ids under default settings in unscoped deployments; tenant-scoped ids are tenant-prefixed, so match them with `mnemostack index --tenant <id>`, and a custom chunk size or the markdown indexer differ); the expansion is capped per call. |
+| `restore` | `boolean` | `false` | Reactivate matching retracted memories in `keep` mode. Applies to every chunk in the call. |
 
 **Return shape:**
 
 ```json
 {
   "ok": true,
-  "results": [{"id": "…", "status": "stored", "offset": 0}],
+  "results": [{"id": "…", "status": "stored", "offset": 0, "retraction": null}],
   "stored": 1,
   "duplicates": 0,
   "failed": 0
 }
 ```
 
-Each result's `status` is `stored`, `duplicate` (content already present — nothing embedded), or `failed` (embedding failure for that item). Re-remembering a memory that was retracted via invalidate REACTIVATES it (the `invalidated_at` marker is cleared, no re-embedding) and reports `stored` — the fact is recallable again in default recall. A `valid_until` on the point is PRESERVED (it may be legitimate ingest-declared expiry, indistinguishable from one set by the invalidate call) — `mnemostack_invalidate` can replace it with another ISO-8601 value, but also marks the memory retracted. Passing `null` preserves the stored expiry; clearing it is unsupported. While that expiry remains, `as_of` queries past that instant still exclude the point. Reactivation does not merge the new call's metadata. Every failure the tool BODY reports returns `{"ok": false, "error": …, "error_kind": …}`; `error_kind` is one of `invalid_argument` (fix the input — includes a document expanding past the per-call chunk budget: split it), `unauthorized` (missing/revoked key or missing `write` scope), `quota_exceeded` (the tenant's storage cap; back off or raise the quota), `embedding_space` (deployment misconfiguration — an operator issue), `embedding_failed` (the provider failed for every item in the call — retriable once the provider recovers), `ingest_policy` (content rejected by the ingest policy), or `error` (any other backend failure — do not retry blindly). One caveat: arguments that violate the tool's declared JSON schema (empty text, negative offset, text beyond the document cap) are rejected by the MCP protocol layer BEFORE the tool runs and surface as protocol-level validation errors without an `error_kind` — schema errors are also input errors, fix and re-send.
+Each result's `status` is `stored`, `duplicate` or `failed`. The
+`retraction` field is `null` for ordinary writes and duplicates. When a
+re-send matches a retracted memory, `ingest.on_retracted`
+(`MNEMOSTACK_ON_RETRACTED`) decides what happens.
+
+- `reactivate` is the default. It clears `invalidated_at` and reports
+  `stored` with `retraction: "reactivated"`. The server keeps the vector,
+  metadata and `valid_until`. It saves the latest removed retraction time
+  as `_last_invalidated_at` and the UTC ISO-8601 reactivation time as
+  `_reactivated_at`.
+- `keep` leaves the memory hidden from ordinary recall and reports
+  `duplicate` with `retraction: "kept"`. Use `restore: true` to reactivate it.
+
+An `as_of` query at or after the saved `valid_until` still excludes the
+memory. Invalidation can set a different end time, and a null end time in
+that call preserves the saved value.
+
+Matching uses the same tenant, source, offset and text. A different source
+or offset, or reworded text, creates a new memory. The setting applies only
+to HTTP and MCP writes. File indexing and SDK writes use their own behavior.
+
+`tenant-migrate` keeps the old memory ids, so a write for the new tenant
+does not recognise the memories it moved, even in `keep` mode. Sending one
+again stores a new, visible memory. `restore: true` also creates a copy and
+does not reactivate the old memory.
+
+Tool failures return `ok: false`, `error` and an `error_kind` of
+`invalid_argument`, `unauthorized`, `quota_exceeded`, `embedding_space`,
+`embedding_failed`, `ingest_policy` or `error`. Invalid arguments rejected
+by the MCP schema surface as protocol validation errors.
 
 The tenant's storage quota is enforced before any write — the tool reads the quota store configured via `mcp-serve --quotas-file` / `MNEMOSTACK_QUOTAS_FILE` / `build_server(quotas_file=…)`. **Point it at the same file `serve --quotas-file` uses**: a deployment with quotas at a non-default path that starts `mcp-serve` without this setting gets HTTP writes capped but MCP writes unbounded.
 
@@ -728,6 +759,7 @@ On failure:
 | `obj` | `string` | Required | Object node or value. |
 | `valid_from` | nullable `string` | `null` | Optional ISO date when the fact starts being valid. |
 | `valid_until` | nullable `string` | `null` | Optional ISO date when the fact stops being valid. |
+| `restore` | `boolean` | `false` | Allow writing over a closed fact in `keep` mode. |
 
 **Return shape:**
 
@@ -736,9 +768,16 @@ On failure:
   "ok": true,
   "subject": "alice",
   "predicate": "works_on",
-  "obj": "mnemostack"
+  "obj": "mnemostack",
+  "kept_closed": false
 }
 ```
+
+In `keep` mode, `kept_closed` is true when a matching fact with an end time
+is preserved. The graph cannot tell a planned end from a retraction, so
+changing or clearing that end time requires `restore: true`. The tool matches
+nodes with the `Entity` label. If either node on a closed fact lacks that
+label, writing the triple creates a separate fact.
 
 On failure:
 
