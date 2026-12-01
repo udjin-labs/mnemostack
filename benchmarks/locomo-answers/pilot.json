@@ -1,0 +1,89 @@
+{
+  "settings_hash": "c14956a951338675d2ab9382c805b4b4f928c035f8b775a77384f4823ff41d39",
+  "questions": 81,
+  "attempted": 81,
+  "attempts": 81,
+  "valid": 81,
+  "failed": 0,
+  "failures_by_reason": {},
+  "seconds": {
+    "mean": 11.93723625966986,
+    "p95": 16.903241956955753
+  },
+  "cost_by_arm_and_kind": {
+    "shared": {
+      "indexing": {
+        "requests": 3,
+        "missing_usage": 0,
+        "input_tokens": 60657,
+        "output_tokens": 0,
+        "cost_nano": 1213140
+      },
+      "query_embedding": {
+        "requests": 81,
+        "missing_usage": 0,
+        "input_tokens": 864,
+        "output_tokens": 0,
+        "cost_nano": 17280
+      },
+      "judge": {
+        "requests": 40,
+        "missing_usage": 0,
+        "input_tokens": 2592,
+        "output_tokens": 3945,
+        "cost_nano": 2231700
+      }
+    },
+    "A": {
+      "llm_reranker": {
+        "requests": 81,
+        "missing_usage": 0,
+        "input_tokens": 123038,
+        "output_tokens": 22545,
+        "cost_nano": 23576300
+      },
+      "answer": {
+        "requests": 83,
+        "missing_usage": 0,
+        "input_tokens": 256633,
+        "output_tokens": 6975,
+        "cost_nano": 29150800
+      },
+      "judge": {
+        "requests": 41,
+        "missing_usage": 0,
+        "input_tokens": 2976,
+        "output_tokens": 4766,
+        "cost_nano": 2680600
+      }
+    },
+    "B": {
+      "decisions": {
+        "requests": 81,
+        "missing_usage": 0,
+        "input_tokens": 1049350,
+        "output_tokens": 0,
+        "cost_nano": 104935000
+      },
+      "answer": {
+        "requests": 83,
+        "missing_usage": 0,
+        "input_tokens": 263832,
+        "output_tokens": 6141,
+        "cost_nano": 29453700
+      },
+      "judge": {
+        "requests": 41,
+        "missing_usage": 0,
+        "input_tokens": 2942,
+        "output_tokens": 4630,
+        "cost_nano": 2609200
+      }
+    }
+  },
+  "requests_without_usage": 0,
+  "spent_nano": 195867720,
+  "remaining_questions": 1459,
+  "estimated_remaining_indexing_nano": 71691760,
+  "projected_total_nano": 4310426665
+}

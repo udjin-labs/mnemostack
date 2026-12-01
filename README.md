@@ -145,6 +145,7 @@ Notes:
 - `cat_5` questions have empty ground truth in this new run and are auto-scored as correct by the benchmark harness. That makes the new `cat_5` strict score (446 / 446, 100.0%) useful for aggregate harness accounting, but not directly comparable to the historical `cat_5` strict score (89.7%) from the older adversarial-question evaluation.
 - Pipeline: Vector retrieval with Gemini embeddings + BM25 + RRF + configurable reranking pipeline. The LLM reranker is not part of the benchmark loop (it is a runtime/server feature), so `rerank_mode` does not affect these numbers.
 - The v0.4.5 run additionally ingests the photo captions (`blip_caption`) that LoCoMo attaches to image-sharing turns — 697 of the 1540 signal questions cite image turns as evidence, and earlier runs silently dropped that content. Answer prompts also show the time of day of each memory since v0.4.5.
+- A separate [paired answer test](https://github.com/udjin-labs/mnemostack/blob/main/benchmarks/locomo-answers/README.md) compares Decisions reranking at depth 50 with the default depth and reranker on 3.6.0, and publishes its per-question verdicts. It uses other models and settings, so its scores cannot be compared with this table. The result files of the runs in this table are not in the repository.
 
 ### Historical LoCoMo results (`gemini-2.5-flash` judge)
 
