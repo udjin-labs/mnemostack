@@ -107,7 +107,8 @@ bash benchmarks/download_locomo.sh
 echo "79fa87e90f04081343b8c8debecb80a9a6842b76a7aa537dc9fdf651ea698ff4  benchmarks/datasets/locomo10.json" | sha256sum -c -
 ```
 
-Stop if the check does not print `OK`. The download script gets the latest
+Stop if the check does not print `OK`. On macOS without `sha256sum`, use
+`shasum -a 256 -c -`. The download script gets the latest
 upstream file and keeps an existing one, so the dataset can differ.
 
 ```bash
@@ -147,10 +148,25 @@ cd benchmarks/locomo-answers-rerun
 git -C ../.. archive v3.6.0 src | tar -x -C src-3.6.0
 export PYTHONPATH=src-3.6.0/src
 python -B locomo_answers.py --mode pilot
+# Repeat until it prints "0 eligible for another attempt".
 python -B locomo_answers.py --mode full --workers 16
 python -B locomo_answers.py --mode score
 python -B locomo_answers.py --mode cleanup
 ```
+
+If something fails:
+
+- Each run of `pilot` or `full` tries a pending question once, and each question
+  has at most 3 attempts in total. Run the same mode again to retry failed
+  questions. `score` refuses to run while a question has attempts left.
+- `full` starts only when every pilot question was tried, at most 2% of them
+  failed, every successful pilot request reported its token usage, and the
+  projected total is within the cap. If token usage is missing, running the
+  pilot again does not help.
+- Exit code 3 means that the cap stopped the run. If questions still have
+  attempts left, there is no score.
+- Run `--mode cleanup` when you stop for any reason. Do not delete
+  `collections.json` before that, because it names the collections to delete.
 
 Model output can change between runs, so the numbers can differ. The published
 pilot used 8 workers, and the full run used 16.
