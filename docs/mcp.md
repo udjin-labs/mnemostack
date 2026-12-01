@@ -603,6 +603,9 @@ Validation failures return structured errors:
 | `invalidated_at` | `string` | `null` | System-time stamp (ISO-8601); default: now (UTC). |
 | `index_root` | `string` | `null` | Owner guard: when set, points owned by a different `index_root` are skipped, so one root cannot invalidate another's chunks in a shared collection. Points carrying no `index_root` tag (legacy / library-ingested) are not protected by the guard. |
 
+Callers can set `invalidated_at`, for example to preserve original dates during
+an import, so the value cannot prove when the retraction happened.
+
 **Return shape:**
 
 ```json

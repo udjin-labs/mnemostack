@@ -4,6 +4,8 @@ Companion OpenClaw plugin for [mnemostack](https://github.com/udjin-labs/mnemost
 
 mnemostack provides the durable recall backend: vector retrieval, BM25/exact-token rescue, graph retrieval, temporal retrieval, fusion, reranking, and answer synthesis. This plugin only decides when to ask for recall and how to add the answer to OpenClaw context.
 
+This plugin is licensed under [Apache-2.0](LICENSE).
+
 ## Quick start
 
 1. Install and configure mnemostack.

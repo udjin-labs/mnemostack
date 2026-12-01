@@ -147,6 +147,42 @@ def test_doctor_all_healthy(patched, capsys):
     assert "[OK" in out
 
 
+@pytest.mark.parametrize("mode, has_paths, expect_warning", [
+    ("auto", True, True),
+    ("bm25", True, True),
+    ("auto", False, False),
+    ("bm25", False, False),
+    ("native_bm25", True, False),
+])
+def test_doctor_warns_when_bm25_paths_are_used(patched, capsys, mode, has_paths, expect_warning):
+    from types import SimpleNamespace
+
+    private_path = "/private/corpus/notes.md"
+    cfg = Config()
+    cfg.recall.text_search = mode
+    cfg.recall.bm25_paths = [private_path] if has_paths else []
+    patched(
+        cfg=cfg,
+        provider=_FakeProvider(),
+        qdrant_cls=_fake_qdrant_cls(payload_schema={
+            "text": SimpleNamespace(data_type="text", params=SimpleNamespace(scoring=True)),
+        }),
+        llm=_FakeLLM(),
+    )
+
+    assert cli.cmd_doctor(_args(json=True)) == 0
+    out = capsys.readouterr().out
+    assert private_path not in out
+    rows = [row for row in json.loads(out)["checks"] if row["section"] == "recall.bm25_paths"]
+    if expect_warning:
+        row, = rows
+        assert row["status"] == "warn"
+        assert "retracted text" in row["detail"]
+        assert "native_bm25" in row["hint"]
+    else:
+        assert rows == []
+
+
 def test_doctor_missing_decisions_key_is_misconfig(patched, monkeypatch, capsys):
     cfg = Config()
     cfg.recall.reranker_backend = "decisions"

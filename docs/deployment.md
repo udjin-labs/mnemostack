@@ -773,6 +773,13 @@ selects the arm; pick by collection size and whether you can re-index:
 | `native_bm25` | Qdrant full-text index | native BM25 | any | no |
 | `sparse` | Qdrant sparse vectors | server tf·idf-like (IDF modifier) | any | **yes** (space written at ingest) |
 
+Search can still return retracted text from `bm25_paths` because these files
+carry no validity data. `mnemostack doctor` warns when file-backed BM25 uses
+paths from the configuration file or `MNEMOSTACK_BM25_PATHS`. The same search
+limitation applies to paths another command receives through `--bm25-path`,
+which `doctor` cannot see.
+Use `native_bm25` when search must respect retractions.
+
 - `auto` (the default) selects `bm25` when `bm25_paths` is configured.
   Otherwise it uses native BM25 as soon as the collection has the BM25-scored
   full-text index, and no lexical arm until then. Collections created by

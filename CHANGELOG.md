@@ -6,6 +6,13 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+- `mnemostack doctor` warns when file-backed BM25 can return retracted text.
+
+### Changed
+- License the OpenClaw plugin under Apache-2.0. This change does not affect
+  the licence of versions already published.
+
 ## [3.6.0] - 2026-11-29
 
 ### Added

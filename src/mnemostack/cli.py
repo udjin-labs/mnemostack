@@ -2071,11 +2071,20 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     # timestamp_format is the other stable config enum: a typo here passes
     # config load but makes TemporalRetriever construction raise at serve
     # time — doctor must flag it, not report a false green.
-    from mnemostack.config import TEXT_SEARCH_MODES
+    from mnemostack.config import TEXT_SEARCH_MODES, resolve_text_search_mode
     from mnemostack.recall.retrievers import TemporalRetriever as _TR
 
     if cfg.recall.text_search in TEXT_SEARCH_MODES:
         add("config.text_search", "ok", cfg.recall.text_search)
+        if cfg.recall.bm25_paths and resolve_text_search_mode(
+            cfg.recall.text_search, cfg.recall.bm25_paths
+        ) == "bm25":
+            add(
+                "recall.bm25_paths",
+                "warn",
+                "file-backed BM25 can return retracted text",
+                "use native_bm25 (existing collections may first need mnemostack text-index)",
+            )
     else:
         add(
             "config.text_search",
