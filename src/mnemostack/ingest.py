@@ -1461,7 +1461,9 @@ def _ingest_remote_items_locked(
         # store-duplicates, and in-request repeats never were.
         attempted = pid in seen_now and pid not in first_seen
         first_seen.add(pid)
-        retraction = "reactivated" if pid in reactivated else "kept" if pid in kept else None
+        retraction: Literal["reactivated", "kept"] | None = (
+            "reactivated" if pid in reactivated else "kept" if pid in kept else None
+        )
         results.append(RemoteMemoryResult(
             id=pid, status=status, embed_attempted=attempted, retraction=retraction
         ))

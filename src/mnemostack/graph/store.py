@@ -230,7 +230,7 @@ class GraphStore:
         try:
             with self.driver.session(database=self.database) as session:
                 for triple in triples:
-                    kept = False
+                    kept: bool | None = False
                     try:
                         kept = self.add_triple(**triple, _session=session)
                         results.append(None)
