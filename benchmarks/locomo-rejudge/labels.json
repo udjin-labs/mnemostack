@@ -1,0 +1,296 @@
+[
+ {
+  "key": [
+   "conv-43",
+   10
+  ],
+  "expected_correct": false
+ },
+ {
+  "key": [
+   "conv-41",
+   124
+  ],
+  "expected_correct": true
+ },
+ {
+  "key": [
+   "conv-41",
+   84
+  ],
+  "expected_correct": true
+ },
+ {
+  "key": [
+   "conv-26",
+   93
+  ],
+  "expected_correct": true
+ },
+ {
+  "key": [
+   "conv-43",
+   0
+  ],
+  "expected_correct": true
+ },
+ {
+  "key": [
+   "conv-41",
+   37
+  ],
+  "expected_correct": false
+ },
+ {
+  "key": [
+   "conv-43",
+   103
+  ],
+  "expected_correct": false
+ },
+ {
+  "key": [
+   "conv-26",
+   44
+  ],
+  "expected_correct": true
+ },
+ {
+  "key": [
+   "conv-47",
+   92
+  ],
+  "expected_correct": false
+ },
+ {
+  "key": [
+   "conv-41",
+   89
+  ],
+  "expected_correct": false
+ },
+ {
+  "key": [
+   "conv-26",
+   142
+  ],
+  "expected_correct": true
+ },
+ {
+  "key": [
+   "conv-43",
+   86
+  ],
+  "expected_correct": false
+ },
+ {
+  "key": [
+   "conv-49",
+   136
+  ],
+  "expected_correct": false
+ },
+ {
+  "key": [
+   "conv-49",
+   78
+  ],
+  "expected_correct": false
+ },
+ {
+  "key": [
+   "conv-43",
+   115
+  ],
+  "expected_correct": true
+ },
+ {
+  "key": [
+   "conv-43",
+   13
+  ],
+  "expected_correct": true
+ },
+ {
+  "key": [
+   "conv-47",
+   109
+  ],
+  "expected_correct": true
+ },
+ {
+  "key": [
+   "conv-26",
+   147
+  ],
+  "expected_correct": false
+ },
+ {
+  "key": [
+   "conv-49",
+   44
+  ],
+  "expected_correct": false
+ },
+ {
+  "key": [
+   "conv-43",
+   154
+  ],
+  "expected_correct": false
+ },
+ {
+  "key": [
+   "conv-47",
+   77
+  ],
+  "expected_correct": true
+ },
+ {
+  "key": [
+   "conv-43",
+   30
+  ],
+  "expected_correct": false
+ },
+ {
+  "key": [
+   "conv-41",
+   94
+  ],
+  "expected_correct": true
+ },
+ {
+  "key": [
+   "conv-47",
+   59
+  ],
+  "expected_correct": true
+ },
+ {
+  "key": [
+   "conv-41",
+   127
+  ],
+  "expected_correct": true
+ },
+ {
+  "key": [
+   "conv-41",
+   87
+  ],
+  "expected_correct": true
+ },
+ {
+  "key": [
+   "conv-26",
+   85
+  ],
+  "expected_correct": true
+ },
+ {
+  "key": [
+   "conv-26",
+   111
+  ],
+  "expected_correct": true
+ },
+ {
+  "key": [
+   "conv-49",
+   90
+  ],
+  "expected_correct": false
+ },
+ {
+  "key": [
+   "conv-43",
+   97
+  ],
+  "expected_correct": true
+ },
+ {
+  "key": [
+   "conv-41",
+   80
+  ],
+  "expected_correct": false
+ },
+ {
+  "key": [
+   "conv-43",
+   132
+  ],
+  "expected_correct": false
+ },
+ {
+  "key": [
+   "conv-49",
+   95
+  ],
+  "expected_correct": false
+ },
+ {
+  "key": [
+   "conv-26",
+   141
+  ],
+  "expected_correct": true
+ },
+ {
+  "key": [
+   "conv-26",
+   146
+  ],
+  "expected_correct": false
+ },
+ {
+  "key": [
+   "conv-47",
+   147
+  ],
+  "expected_correct": false
+ },
+ {
+  "key": [
+   "conv-47",
+   80
+  ],
+  "expected_correct": true
+ },
+ {
+  "key": [
+   "conv-41",
+   32
+  ],
+  "expected_correct": false
+ },
+ {
+  "key": [
+   "conv-49",
+   21
+  ],
+  "expected_correct": false
+ },
+ {
+  "key": [
+   "conv-41",
+   128
+  ],
+  "expected_correct": true
+ },
+ {
+  "key": [
+   "conv-26",
+   149
+  ],
+  "expected_correct": true
+ },
+ {
+  "key": [
+   "conv-43",
+   48
+  ],
+  "expected_correct": false
+ }
+]

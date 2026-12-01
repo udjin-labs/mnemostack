@@ -15,7 +15,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   or a graph fact was kept closed.
 - Document Decisions reranking with `recall.arm_depth: 50` as an option for
   better answers, with the evidence and its limits.
-  `benchmarks/locomo-answers/` has the paired LoCoMo test.
+  `benchmarks/locomo-answers/` has the paired LoCoMo test, and
+  `benchmarks/locomo-rejudge/` has its answers judged again by a stronger model.
 
 ### Changed
 - License the OpenClaw plugin under Apache-2.0. This change does not affect

@@ -149,6 +149,8 @@ output file for each run; the runner refuses to overwrite an existing report.
 - [`locomo-answers/`](locomo-answers/README.md): a paired answer test of
   Decisions with depth 50 against the default depth and reranker, with the per-question
   verdicts, the request ledger and commands to recompute the result.
+- [`locomo-rejudge/`](locomo-rejudge/README.md): the same answers judged again by
+  a stronger model, with the verdicts and a script to recompute the result.
 
 The first three honour `LOCOMO_DATASET` for the dataset path.
 
