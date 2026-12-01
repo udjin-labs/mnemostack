@@ -6,7 +6,7 @@ the graph's ``valid_from``/``valid_until`` model (see ``GraphStore``):
 
 - ``valid_from``     — world-time: the fact became true at this instant.
 - ``valid_until``    — world-time: the fact stopped being true at this instant.
-- ``invalidated_at`` — system-time: when *we recorded* the fact as stale.
+- ``invalidated_at`` — system-time: a retraction time that callers can set.
 
 A fact is **current** iff ``invalidated_at`` is absent. Default recall returns
 only current facts; point-in-time recall (``as_of``) ignores ``invalidated_at``

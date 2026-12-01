@@ -2537,10 +2537,9 @@ def build_app(config: ServerConfig | None = None) -> FastAPI:
         `/memories` reactivates an invalidated memory.
 
         Source scope is FIRST-RETRACTION-WINS: a point this source already
-        had invalidated is not restamped by a later source-scoped call
-        (and is not counted in `requested`), because `invalidated_at`
-        records when the memory was actually retracted. Retract by id to
-        change an existing retraction's bounds.
+        had invalidated keeps its current `invalidated_at` in
+        a later source-scoped call (and is not counted in `requested`).
+        Retract by id to change an existing retraction's bounds.
         """
         problem = _selector_problem(req.ids, req.source)
         if problem is None:
@@ -2597,12 +2596,9 @@ def build_app(config: ServerConfig | None = None) -> FastAPI:
                         # Consequence, documented rather than papered over:
                         # source retraction is FIRST-RETRACTION-WINS. A point
                         # already invalidated keeps the `invalidated_at` and
-                        # `valid_until` of the call that retracted it — a later
-                        # source-scoped call does not restamp it, because
-                        # `invalidated_at` records WHEN the memory was actually
-                        # retracted and rewriting it would falsify that. To
-                        # change an existing retraction's world-time bound, name
-                        # the point by id.
+                        # `valid_until` values it currently has on
+                        # a later source-scoped call. To change an existing
+                        # retraction's world-time bound, name the point by id.
                         skip_invalidated=True,
                     )
                     complete = not more

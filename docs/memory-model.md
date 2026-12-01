@@ -64,8 +64,10 @@ not retract the old statement. An application can invalidate the superseded
 memory, set the world-time interval it knows, and preserve the source of each
 statement. Graph facts also support temporal validity.
 
-`invalidated_at` records a system-time retraction; ordinary recall hides stale
-facts. `as_of` instead reads `valid_from <= as_of < valid_until`, with missing
+`invalidated_at` marks a memory as retracted. Callers can set this value, for
+example to preserve original dates during an import, so it cannot prove when
+the retraction happened. Ordinary recall hides stale facts. `as_of` reads
+`valid_from <= as_of < valid_until`, with missing
 bounds open, and ignores `invalidated_at`. It can therefore return facts hidden
 from current recall. Without known validity bounds it cannot reconstruct a
 history that was never recorded. See [validity contracts](api-stability.md#on-disk--payload-contracts).
