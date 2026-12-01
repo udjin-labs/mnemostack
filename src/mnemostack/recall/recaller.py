@@ -156,19 +156,26 @@ def _fetch_limit(base: int, include_invalidated: bool, as_of: str | None) -> int
 # `from .recaller import memory_key` keeps working.
 
 
-def _takes_recall_scope(retriever: Any) -> bool:
-    """True when ``retriever.search`` can receive ``recall_scope``.
+def _takes_search_keyword(retriever: Any, keyword: str) -> bool:
+    """Check both the capability marker and the search signature.
 
     The class marker alone is not enough: a subclass written before the
     marker existed inherits it, and its own ``search`` has the old signature.
     """
-    if not getattr(retriever, "accepts_recall_scope", False):
+    if not getattr(retriever, f"accepts_{keyword}", False):
         return False
     try:
         parameters = inspect.signature(retriever.search).parameters.values()
     except (TypeError, ValueError):
-        return True
-    return any(p.name == "recall_scope" or p.kind is p.VAR_KEYWORD for p in parameters)
+        return keyword == "recall_scope"
+    return any(
+        p.kind is p.VAR_KEYWORD
+        or (
+            p.name == keyword
+            and (keyword == "recall_scope" or p.kind in (p.POSITIONAL_OR_KEYWORD, p.KEYWORD_ONLY))
+        )
+        for p in parameters
+    )
 
 
 def is_floor_extra(result: Any) -> bool:
@@ -1545,6 +1552,7 @@ class Recaller:
         def _run(retr):
             start = time.monotonic()
             err: str | None = None
+            errors: list[Exception] = []
             # Under a tenant, only retrievers that can enforce the tenant filter
             # may contribute — a retriever that can't scope (file-backed BM25, or
             # graph until it's tenant-scoped) is skipped so its cross-tenant hits
@@ -1588,12 +1596,17 @@ class Recaller:
                     search_kwargs["include_invalidated"] = include_invalidated
                 if tenant is not None and getattr(retr, "accepts_tenant", False):
                     search_kwargs["tenant"] = tenant
-                if recall_scope is not None and _takes_recall_scope(retr):
+                if recall_scope is not None and _takes_search_keyword(retr, "recall_scope"):
                     # Per-recall shared state (e.g. the graph arm's probe
                     # budget must span expanded-query variants, not reset
                     # per variant).
                     search_kwargs["recall_scope"] = recall_scope
+                if _takes_search_keyword(retr, "on_error"):
+                    search_kwargs["on_error"] = errors.append
                 hits = retr.search(query, limit=fetch_limit, **search_kwargs)
+                if errors:
+                    first_error = errors[0]
+                    err = f"{type(first_error).__name__}: {first_error}"
                 # Drop stale hits before fusion/floor so invalidated facts
                 # neither crowd out current ones nor get re-appended by the
                 # vector floor. Graph hits (no bounds) already came filtered
@@ -2085,7 +2098,7 @@ class Recaller:
             if getattr(retriever, "name", None) == "vector":
                 try:
                     scope_kw = {}
-                    if _takes_recall_scope(retriever):
+                    if _takes_search_keyword(retriever, "recall_scope"):
                         scope_kw["recall_scope"] = recall_scope
                     return retriever.search(query, limit=limit, filters=filters, **tkw, **scope_kw)
                 except Exception:

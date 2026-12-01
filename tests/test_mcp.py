@@ -1618,6 +1618,28 @@ def test_mcp_graph_add_triple_shares_the_remote_contract(tmp_path, monkeypatch):
     assert ok["ok"] is True and added[-1]["predicate"] == "works_on"
 
 
+@pytest.mark.parametrize("date", ["9999-12-31T23:59:59-01:00", "0001-01-01T00:00:00+01:00"])
+@pytest.mark.parametrize(
+    ("field", "message"),
+    [
+        ("valid_from", "valid_from must be ISO-8601"),
+        ("valid_until", "valid_until must be ISO-8601 or 'current'"),
+    ],
+)
+def test_mcp_graph_add_triple_rejects_utc_overflow(tmp_path, monkeypatch, field, message, date):
+    graph = MagicMock()
+    monkeypatch.setattr("mnemostack.graph.factory.make_graph_store", lambda *a, **kw: graph)
+    mcp = _auth_mcp(tmp_path, monkeypatch, scopes="write", memgraph="bolt://x")
+    result = asyncio.run(mcp.call_tool(
+        "mnemostack_graph_add_triple",
+        {"subject": "a", "predicate": "KNOWS", "obj": "b", field: date},
+    ))
+    assert result.structured_content == {
+        "ok": False, "error_kind": "invalid_argument", "error": message,
+    }
+    graph.add_triple.assert_not_called()
+
+
 def test_mcp_graph_add_triple_caps_and_unicode(tmp_path, monkeypatch):
     """R17 pins: MCP triple writes are capped like HTTP (512-char entities)
     via the SHARED validator, and non-ASCII-letter predicates are legal —

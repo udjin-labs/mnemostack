@@ -7,6 +7,7 @@ test_mcp.py; both surfaces share the same validator/ingest path pinned here.
 from __future__ import annotations
 
 from datetime import datetime, timezone
+from unittest.mock import Mock
 
 import pytest
 
@@ -1752,6 +1753,39 @@ def test_triples_reject_inverted_intervals(monkeypatch, tmp_path):
         headers=hdr,
     )
     assert r.status_code == 400 and "precede" in r.json()["detail"]
+
+
+@pytest.mark.parametrize("date", ["9999-12-31T23:59:59-01:00", "0001-01-01T00:00:00+01:00"])
+def test_validate_remote_triple_rejects_utc_overflow_before_order_check(date):
+    assert validate_remote_triple("a", "KNOWS", "b", date, "2026-01-01") == (
+        "valid_from must be ISO-8601"
+    )
+    assert validate_remote_triple("a", "KNOWS", "b", "2026-01-01", date) == (
+        "valid_until must be ISO-8601 or 'current'"
+    )
+
+
+@pytest.mark.parametrize("date", ["9999-12-31T23:59:59-01:00", "0001-01-01T00:00:00+01:00"])
+@pytest.mark.parametrize(
+    ("field", "message"),
+    [
+        ("valid_from", "valid_from must be ISO-8601"),
+        ("valid_until", "valid_until must be ISO-8601 or 'current'"),
+    ],
+)
+def test_triples_reject_utc_overflow_before_creating_driver(monkeypatch, tmp_path, field, message, date):
+    client, headers, calls = _triples_app(monkeypatch, tmp_path)
+    make_graph_store = Mock()
+    monkeypatch.setattr("mnemostack.graph.factory.make_graph_store", make_graph_store)
+    response = client.post(
+        "/triples",
+        headers=headers,
+        json={"triples": [{"subject": "a", "predicate": "KNOWS", "object": "b", field: date}]},
+    )
+    assert response.status_code == 400
+    assert response.json() == {"detail": f"triples[0]: {message}"}
+    assert calls == []
+    make_graph_store.assert_not_called()
 
 
 def test_predicate_rejects_unicode_number_characters():
