@@ -157,6 +157,13 @@ pilot used 8 workers, and the full run used 16.
 - The test is in English only. It has no unanswerable questions (category 5).
 - The judge's reasons and full replies were not saved. Without the generated
   answers, nobody can check the verdicts by judging the same answers again.
+- The script rejects an answer when the reranker fails, but not when a retriever
+  fails and the search continues without it. This did not happen in the main
+  searches of this run: in all 3,080 of them (1,540 questions in two setups), the
+  only tag in `degraded` is `temporal:no_parse`, which means that the question has
+  no date. The script does not track searches that the answer generator starts
+  itself. The script is not changed, because its hash is part of every record.
+  For a new run, check the `degraded` tags before you use the result.
 - The per-arm times in the records are not a fair speed comparison. A always
   ran before B, and the questions ran in parallel.
 - The result cannot be compared with the 82.9% in the main README. That run
