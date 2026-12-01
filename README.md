@@ -295,6 +295,7 @@ Built-in profiles cover OpenClaw webchat and Telegram envelopes; pass `profiles=
 | `MNEMOSTACK_LLM` / `MNEMOSTACK_LLM_PROVIDER` | LLM provider | Answer generation / reranking |
 | `MNEMOSTACK_BM25_PATHS` | BM25 corpus paths separated by `os.pathsep` (`:` on Unix) | CLI / HTTP / MCP BM25 retriever |
 | `MNEMOSTACK_TEXT_SEARCH` | Lexical arm: `auto`, `off`, `bm25`, `native_bm25`, or `sparse` | CLI / HTTP / MCP recall |
+| `MNEMOSTACK_ON_RETRACTED` | `ingest.on_retracted` defaults to `reactivate`. Use `keep` to preserve retractions unless the call sets `restore: true`. Results report `retraction` for memories and `kept_closed` for graph facts. Memory reactivation records `_last_invalidated_at` and `_reactivated_at`. | HTTP / MCP writes |
 | `MNEMOSTACK_AUTO_RECORD_IOR` | `true`/`false` toggle for HTTP recall exposure logging | HTTP stateful pipeline |
 | `MNEMOSTACK_EMBEDDING_MODEL` / `MNEMOSTACK_LLM_MODEL` | Override the embedding / LLM model name | CLI / HTTP / MCP |
 | `MNEMOSTACK_VECTOR_HOST` / `MNEMOSTACK_VECTOR_COLLECTION` | Aliases for the Qdrant URL / collection | CLI / HTTP / MCP |

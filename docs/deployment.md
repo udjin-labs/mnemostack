@@ -451,6 +451,38 @@ Index a corpus **for a tenant** with `mnemostack index --tenant <id>` (the fixed
 
 `GET /memories?source=…` answers the other half — "what do you hold from this source, and does it still match what I have" — returning `{id, content_hash, timestamp, indexed_at}` per point, ordered by id, paginated with `after` (`limit` up to 500) and gated by the `read` scope. `after` is the last id of the previous page and is validated in the same id domain as the lifecycle selectors (a malformed cursor is a `400`, not an empty page). Like any id cursor, it assumes the store yields a stable order across calls — Qdrant does; a CUSTOM store whose iteration order can change between calls cannot be paginated correctly by any cursor and must not back this endpoint (the source-scoped lifecycle calls are unaffected: each re-selects from the start and passes no cursor). `timestamp` comes back in the deployment's own domain — an ISO string under the default `recall.timestamp_format: iso`, a number under `epoch`/`epoch_ms`. It deliberately returns **no memory text**: the check exists so a client can detect divergence between its own state and the service's, and it must not become a second read channel for memory content with its own scope semantics. `content_hash` is the source snapshot recorded at ingest; points stored before that feature return `null`. All three source-capable endpoints — the listing, `POST /invalidate` and `DELETE /memories` — accept the same `index_root` owner guard, which skips points owned by a different indexing root (a point carrying no `index_root` tag is not protected by it, and is still selected under any guard). `DELETE /memories` carries its bounded id list in a JSON request body; verify that every reverse proxy and ingress on the deployment path preserves DELETE bodies before relying on it for erasure. One scoping note on the serialization contract: the in-process same-tenant write lock covers `POST /memories` against itself — lifecycle calls racing a concurrent re-remember of the same content are best-effort, like cross-worker writers. Graph facts written via `/triples` are separate records (retract them with `POST /triples/invalidate` or `mnemostack_graph_invalidate`), and file-backed BM25 corpora (`bm25_paths`) are operator-owned files outside the erasure surface. Writes are additionally bounded per tenant: the storage quota (`mnemostack quota set --tenant <tenant> --max-points N`) is enforced before any `/memories` write (`507 Insufficient Storage` when exceeded — embedding is paid by the SERVER, so cap every external tenant), and the per-tenant rate limit (`--max-rps`) applies to authenticated data calls (`429`). Client metadata cannot set server-owned payload keys (`tenant_id`, underscore-prefixed structural keys, `tags`/`timestamp` which have dedicated capped fields, the lifecycle marker `invalidated_at` — retraction goes through the invalidate API — and the deployment's configured `recall.text_key`/`timestamp_key`; all rejected with `400`). Metadata `valid_from`/`valid_until` must parse as ISO-8601 (`current` allowed for `valid_until`), numbers must fit signed int64 and be finite, and nesting depth is capped — all rejected with `400` before any embedding cost, and duplicate content re-sent to `/memories` is detected against the store and costs zero embedding calls. If you run `mcp-serve` next to `serve`, give it the same quota store (`mcp-serve --quotas-file` / `MNEMOSTACK_QUOTAS_FILE`) so the MCP remember tool enforces the same caps. Two operational notes: same-tenant writes are serialized within one process, but across multiple workers/processes the storage quota stays a best-effort guardrail (concurrent near-cap writers can land slightly over; the count-before-write contract documented since the quota shipped) and a concurrent duplicate may pay embedding twice while still storing one point. The operator endpoints stay **unauthenticated even under `--auth`** — `/health`, `/healthz`, `/readyz`, `/status`, `/metrics` expose version, dependency reachability, and counters; under `--auth`, `/metrics` shows tenant labels only to an `admin` key; protect them at your proxy (or bind to a trusted interface) if that's sensitive. (Auth is off by default — single-tenant deployments are unaffected.) You can still additionally inject a tenant filter at a reverse proxy for defense-in-depth. Upgrade note: on 0.5.0 and earlier, several retrievers ignored `filters=` entirely — see the Security section of the changelog.
 
+### Re-sending retracted items
+
+Set `ingest.on_retracted: keep` in YAML or `MNEMOSTACK_ON_RETRACTED=keep` in the
+environment to preserve retractions when clients re-send data. The default is
+`reactivate`. These settings apply only to HTTP and MCP writes. File indexing
+and SDK writes use their own behavior.
+
+`POST /memories` and `POST /triples` accept a top-level `restore` boolean. The
+MCP tools `mnemostack_remember` and `mnemostack_graph_add_triple` accept the same
+parameter. It defaults to `false`. Set it to `true` to use the default
+`reactivate` behavior for that call.
+
+Memory results report `retraction` as `null`, `"reactivated"` or `"kept"`.
+A kept memory stays hidden from ordinary recall and counts as a duplicate.
+A reactivated memory reuses its vector and keeps its `valid_until`. The server
+stores only the latest retraction time in `_last_invalidated_at` and records
+the reactivation in `_reactivated_at` as a UTC ISO-8601 timestamp. The match
+requires the same tenant, source, offset and text. Text from another source or
+offset, or reworded text, creates a new memory.
+
+`tenant-migrate` keeps the old memory ids, so a write for the new tenant
+does not recognise the memories it moved, even in `keep` mode. Sending one
+again stores a new, visible memory. `restore: true` also creates a copy and
+does not reactivate the old memory.
+
+Graph write results report `kept_closed: true` when a matching closed fact is
+preserved. It still counts as added. The graph cannot tell a planned end from
+a retraction, so `keep` protects every end time. Changing or clearing that end
+time requires `restore: true`. Writes match nodes with the `Entity` label.
+If either node of the closed fact lacks that label, the write creates a
+separate fact.
+
 ### External key store (OpenBao / Vault-compatible)
 
 By default service keys live in a local hashed-JSON file (`FileKeyStore`). If you

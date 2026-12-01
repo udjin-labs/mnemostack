@@ -979,7 +979,7 @@ def test_mcp_invalidate_pre_bootstrap_is_zero_not_error(monkeypatch):
 
 def _auth_mcp(
     tmp_path, monkeypatch, *, scopes="read", tenant="alpha", rec=None, memgraph=None,
-    secret_policy="off",
+    secret_policy="off", on_retracted="reactivate",
 ):
     import mnemostack.mcp.server as srv
     from mnemostack.auth import FileKeyStore
@@ -1010,6 +1010,7 @@ def _auth_mcp(
         api_key=key,
         keys_file=str(ks),
         secret_policy=secret_policy,
+        on_retracted=on_retracted,
     )
 
 
@@ -1117,6 +1118,22 @@ def test_mcp_graph_tools_scoped_under_tenant(tmp_path, monkeypatch):
     )
     assert w.structured_content["ok"] is True
     assert rec["w_tenant"] == "acme"  # write stamped with the key's tenant
+
+
+@pytest.mark.parametrize("secret_policy", ["off", "block"])
+def test_mcp_graph_add_triple_keep_and_restore(tmp_path, monkeypatch, secret_policy):
+    graph = MagicMock()
+    graph.add_triple.side_effect = lambda **kwargs: kwargs["keep_closed"]
+    monkeypatch.setattr("mnemostack.graph.factory.make_graph_store", lambda *a, **kw: graph)
+    mcp = _auth_mcp(
+        tmp_path, monkeypatch, scopes="write", memgraph="bolt://x",
+        secret_policy=secret_policy, on_retracted="keep",
+    )
+    args = {"subject": "alice", "predicate": "KNOWS", "obj": "bob"}
+    for payload, kept in ((args, True), ({**args, "restore": True}, False)):
+        result = asyncio.run(mcp.call_tool("mnemostack_graph_add_triple", payload))
+        assert result.structured_content == {"ok": True, **args, "kept_closed": kept}
+        assert graph.add_triple.call_args.kwargs["keep_closed"] is kept
 
 
 def test_mcp_graph_add_triple_needs_write_scope(tmp_path, monkeypatch):
@@ -1283,7 +1300,10 @@ class _RememberEmbedding:
         return [self.embed(t) for t in texts]
 
 
-def _remember_mcp(tmp_path, monkeypatch, *, scopes="read,write", tenant="alpha", secret_policy="off"):
+def _remember_mcp(
+    tmp_path, monkeypatch, *, scopes="read,write", tenant="alpha",
+    secret_policy="off", on_retracted="reactivate",
+):
     """MCP server with a REAL in-memory vector store behind the remember tool."""
     from qdrant_client import QdrantClient
 
@@ -1310,6 +1330,7 @@ def _remember_mcp(tmp_path, monkeypatch, *, scopes="read,write", tenant="alpha",
         api_key=key,
         keys_file=str(ks),
         secret_policy=secret_policy,
+        on_retracted=on_retracted,
     )
     return mcp, store, emb
 
@@ -1349,6 +1370,28 @@ def test_mcp_remember_duplicates_cost_no_embedding(tmp_path, monkeypatch):
     second = asyncio.run(mcp.call_tool("mnemostack_remember", args)).structured_content
     assert first["stored"] == 1 and second["duplicates"] == 1
     assert len(emb.embedded) == n  # retry embedded nothing
+
+
+@pytest.mark.parametrize("secret_policy", ["off", "block"])
+def test_mcp_remember_keep_and_restore(tmp_path, monkeypatch, secret_policy):
+    mcp, store, emb = _remember_mcp(
+        tmp_path, monkeypatch, secret_policy=secret_policy, on_retracted="keep",
+    )
+    args = {"text": "same fact", "source": "chat"}
+    first = asyncio.run(mcp.call_tool("mnemostack_remember", args)).structured_content
+    assert first["ok"] and first["results"][0]["retraction"] is None
+    pid = first["results"][0]["id"]
+    store.invalidate([pid], tenant="alpha")
+    for payload, status, retraction in (
+        (args, "duplicate", "kept"),
+        ({**args, "restore": True}, "stored", "reactivated"),
+    ):
+        result = asyncio.run(mcp.call_tool("mnemostack_remember", payload)).structured_content
+        assert result["ok"]
+        assert result["results"] == [
+            {"id": pid, "status": status, "offset": 0, "retraction": retraction},
+        ]
+    assert emb.embedded == [args["text"]]
 
 
 def test_mcp_remember_rejects_reserved_metadata(tmp_path, monkeypatch):

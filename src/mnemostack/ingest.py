@@ -44,6 +44,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Literal
 
+from mnemostack.config import validate_on_retracted
 from mnemostack.embeddings.base import EmbeddingProvider
 from mnemostack.embeddings.roles import (
     EMBEDDING_SPACE_KEY,
@@ -164,6 +165,8 @@ _PROTECTED_PAYLOAD_KEYS = frozenset(
         # member list decides which windows a retraction removes.
         "_window_members",
         "_windowed",
+        "_last_invalidated_at",
+        "_reactivated_at",
         "synthetic_prefix_len",
         # Code-metadata ownership record: names the keys a --code refresh
         # deletes when the chunk stops being code — a planted list would
@@ -519,6 +522,7 @@ class RemoteMemoryResult:
     #: point reuses the stored vector — status "stored", zero embed cost),
     #: so metering can attribute actual provider spend, not statuses.
     embed_attempted: bool = False
+    retraction: Literal["reactivated", "kept"] | None = None
 
 
 class RemoteIngestResults(list[RemoteMemoryResult]):
@@ -1067,13 +1071,15 @@ def ingest_remote_items(
     timestamp_format: str = "iso",
     secret_policy: str = "off",
     window_size: int = 1,
+    on_retracted: str = "reactivate",
+    restore: bool = False,
 ) -> RemoteIngestResults:
     """Ingest client-supplied items with store-backed duplicate detection.
 
     The deterministic id of every item is computed up front; ids already in
-    the store (tenant-scoped when scoped) — and repeats within the request —
-    are reported as ``duplicate`` WITHOUT embedding, so a client retry or a
-    re-sent conversation costs zero provider calls. The rest go through a
+    the store (tenant-scoped when scoped) reuse the existing vector.
+    A retracted memory is reactivated and reported as ``stored`` unless
+    ``on_retracted="keep"`` and ``restore`` is false. The rest go through a
     fresh :class:`Ingestor` (space guard, quota check before upsert,
     resilient batch embedding). Raises ``QuotaExceededError`` /
     ``EmbeddingSpaceError`` for the caller's surface to map; per-item
@@ -1100,6 +1106,7 @@ def ingest_remote_items(
     """
     from .ingest_policy import SecretPolicy
 
+    validate_on_retracted(on_retracted)
     if not isinstance(window_size, int) or isinstance(window_size, bool) or window_size < 1:
         raise ValueError("window_size must be an integer >= 1")
     policy = SecretPolicy(secret_policy)
@@ -1165,6 +1172,7 @@ def ingest_remote_items(
                 text_key=text_key,
                 timestamp_key=timestamp_key,
                 timestamp_format=timestamp_format,
+                keep_retracted=on_retracted == "keep" and not restore,
             )
         )
         if window_size > 1:
@@ -1239,6 +1247,7 @@ def _ingest_remote_items_locked(
     text_key: str,
     timestamp_key: str,
     timestamp_format: str,
+    keep_retracted: bool,
 ) -> list[RemoteMemoryResult]:
     ids = [
         stable_chunk_id(item.source, item.offset, item.text, tenant=tenant)
@@ -1351,10 +1360,12 @@ def _ingest_remote_items_locked(
         _meter_spend()
         stored = {str(pid) for pid in stats.ids}
     # Lifecycle: an existing id may be a RETRACTED memory (invalidated_at
-    # set). Re-remembering the same fact must make it recallable again —
+    # set). In keep mode without restore, it stays retracted. Otherwise,
+    # re-remembering the same fact must make it recallable again —
     # reporting a hidden point as "duplicate" would claim success while
     # default recall stays empty. Reactivate via a payload patch clearing
-    # ONLY invalidated_at: valid_until is dual-use (the invalidate call
+    # invalidated_at and recording the latest retraction and reactivation
+    # times. valid_until is dual-use (the invalidate call
     # MAY set it, but it is equally legitimate ingest-declared expiry, and
     # payloads carry no provenance to tell the two apart) — deleting it
     # would destroy client content, so it is PRESERVED and the as_of
@@ -1368,6 +1379,7 @@ def _ingest_remote_items_locked(
     # after a successful upsert) shares the store the upsert just wrote —
     # correlated availability — and still propagates loudly.
     reactivated: set[str] = set()
+    kept: set[str] = set()
     if existing:
         # Same getattr-not-except discipline as the duplicate probe above.
         # `collection` is part of the probed SHAPE too: a duck store with a
@@ -1375,39 +1387,46 @@ def _ingest_remote_items_locked(
         # semantics instead of raising on the direct attribute access.
         retrieve_fn = getattr(getattr(store, "client", None), "retrieve", None)
         collection = getattr(store, "collection", None)
-        stale_ids: list[str] = []
+        stale: dict[str, Any] = {}
         if callable(retrieve_fn) and collection is not None:
             points = retrieve_fn(
                 collection, ids=list(existing),
                 with_payload=["invalidated_at"], with_vectors=False,
             )
-            stale_ids = [
-                str(pt.id)
+            stale = {
+                str(pt.id): pt.payload["invalidated_at"]
                 for pt in points
                 if (getattr(pt, "payload", None) or {}).get("invalidated_at")
-            ]
+            }
         # else: duck store — historical duplicate semantics
-        if stale_ids:
+        if keep_retracted:
+            kept = set(stale)
+        elif stale:
             from mnemostack.vector.patch import PayloadPatch
 
+            now = datetime.now(timezone.utc).isoformat()
             patched = store.apply_payload_patches(
                 [
-                    PayloadPatch(id=pid, delete_keys=("invalidated_at",))
-                    for pid in stale_ids
+                    PayloadPatch(
+                        id=pid,
+                        set_values={"_last_invalidated_at": invalidated, "_reactivated_at": now},
+                        delete_keys=("invalidated_at",),
+                    )
+                    for pid, invalidated in stale.items()
                 ],
                 **tkw,
             )
-            if patched == len(stale_ids):
-                reactivated = set(stale_ids)
+            if patched == len(stale):
+                reactivated = set(stale)
             else:
                 # The patch silently skips points that vanished mid-flight
                 # (concurrent prune/delete) — re-verify instead of reporting
                 # "stored" for a memory that no longer exists; unverified
                 # ids drop out of `existing` so they surface as failed.
-                # (stale_ids non-empty implies retrieve_fn/collection were
+                # (stale non-empty implies retrieve_fn/collection were
                 # present — the guard is for the type checker.)
                 verify = (
-                    retrieve_fn(collection, ids=stale_ids, with_payload=True)
+                    retrieve_fn(collection, ids=list(stale), with_payload=True)
                     if callable(retrieve_fn)
                     else []
                 )
@@ -1417,7 +1436,7 @@ def _ingest_remote_items_locked(
                     if not (getattr(pt, "payload", None) or {}).get("invalidated_at")
                 }
                 reactivated = cleared
-                for pid in stale_ids:
+                for pid in stale:
                     if pid not in cleared:
                         existing.discard(pid)
     results: list[RemoteMemoryResult] = []
@@ -1442,9 +1461,10 @@ def _ingest_remote_items_locked(
         # store-duplicates, and in-request repeats never were.
         attempted = pid in seen_now and pid not in first_seen
         first_seen.add(pid)
-        results.append(
-            RemoteMemoryResult(id=pid, status=status, embed_attempted=attempted)
-        )
+        retraction = "reactivated" if pid in reactivated else "kept" if pid in kept else None
+        results.append(RemoteMemoryResult(
+            id=pid, status=status, embed_attempted=attempted, retraction=retraction
+        ))
     counter("mnemostack.ingest.remote_items", len(items))
     counter("mnemostack.ingest.remote_stored", sum(r.status == "stored" for r in results))
     return results

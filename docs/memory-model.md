@@ -72,6 +72,27 @@ bounds open, and ignores `invalidated_at`. It can therefore return facts hidden
 from current recall. Without known validity bounds it cannot reconstruct a
 history that was never recorded. See [validity contracts](api-stability.md#on-disk--payload-contracts).
 
+By default, re-sending a retracted memory through HTTP or MCP reactivates it.
+With `ingest.on_retracted: keep` (`MNEMOSTACK_ON_RETRACTED=keep`), it stays
+retracted unless the call sets `restore: true`. This matches the same tenant,
+source, offset and text. A new source, offset or wording creates a new memory.
+The result's `retraction` is `null`, `"reactivated"` or `"kept"`. Reactivation
+keeps `valid_until` and records the latest retraction time in
+`_last_invalidated_at` and the UTC reactivation time in `_reactivated_at`.
+These times are best effort. If an update fails partway, a reactivated
+memory can have missing or older times.
+
+`tenant-migrate` keeps the old memory ids, so a write for the new tenant
+does not recognise the memories it moved, even in `keep` mode. Sending one
+again stores a new, visible memory. `restore: true` also creates a copy and
+does not reactivate the old memory.
+
+Graph writes report `kept_closed` when `keep` preserves a fact's end time.
+The graph cannot tell a planned end from a retraction. Changing the end time
+in `keep` mode requires `restore: true`. Graph writes match facts whose nodes
+have the `Entity` label. A closed fact with a node that lacks that label stays
+separate. File indexing and SDK writes are outside this setting.
+
 A citation points to evidence, but its source may have changed. `resolve` checks
 supported local-file citations against the current file and reports whether the
 fragment is intact, moved, changed, missing, or unresolvable, or whether only

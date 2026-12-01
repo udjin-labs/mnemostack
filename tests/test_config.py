@@ -26,6 +26,33 @@ def test_default_config_values(isolated_env, tmp_path, monkeypatch):
     assert cfg.llm.provider == "gemini"
     assert cfg.graph.uri is None
     assert cfg.recall.rrf_k == 60
+    assert cfg.ingest.on_retracted == "reactivate"
+
+
+def test_on_retracted_file_and_env(isolated_env, tmp_path):
+    cfg_path = tmp_path / "config.yaml"
+    cfg_path.write_text("ingest:\n  on_retracted: keep\n")
+    assert Config.load(cfg_path).ingest.on_retracted == "keep"
+    isolated_env.setenv("MNEMOSTACK_ON_RETRACTED", "reactivate")
+    assert Config.load(cfg_path).ingest.on_retracted == "reactivate"
+    pytest.importorskip("fastapi")
+    from mnemostack.server import ServerConfig
+
+    isolated_env.setenv("MNEMOSTACK_CONFIG", str(cfg_path))
+    isolated_env.setenv("MNEMOSTACK_ON_RETRACTED", "keep")
+    assert ServerConfig.from_env().on_retracted == "keep"
+
+
+@pytest.mark.parametrize("value", ["unknown", ""])
+def test_on_retracted_rejects_invalid_file_and_env(isolated_env, tmp_path, value):
+    cfg_path = tmp_path / "config.yaml"
+    cfg_path.write_text(f"ingest:\n  on_retracted: {value!r}\n")
+    with pytest.raises(ValueError, match=r"ingest\.on_retracted"):
+        Config.load(cfg_path)
+    cfg_path.write_text("ingest:\n  on_retracted: keep\n")
+    isolated_env.setenv("MNEMOSTACK_ON_RETRACTED", value)
+    with pytest.raises(ValueError, match=r"ingest\.on_retracted"):
+        Config.load(cfg_path)
 
 
 def test_load_from_yaml(isolated_env, tmp_path):

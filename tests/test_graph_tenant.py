@@ -13,6 +13,8 @@ from __future__ import annotations
 from typing import Any
 from unittest.mock import MagicMock
 
+import pytest
+
 from mnemostack.cli import _graph_relabel_preflight
 from mnemostack.graph.store import GraphStore
 from mnemostack.recall.pipeline.base import PipelineContext
@@ -109,6 +111,66 @@ def test_add_triple_unscoped_does_not_tenant_key_or_clobber():
     # The edge SET is guarded so an unscoped write can't overwrite a tenant-owned
     # edge's props (on a single-tenant graph every edge is tenant-less, so it runs).
     assert "CASE WHEN r.tenant IS NULL" in cypher
+
+
+@pytest.mark.parametrize("tenant", [None, "acme"])
+def test_add_triple_default_query_and_params_unchanged(tenant):
+    session = _RecordingSession()
+    store = _store_with(session)
+    assert store.add_triple("Alice", "KNOWS", "Bob", tenant=tenant) is None
+    node_key = ", tenant: $tenant" if tenant else ""
+    node_set = ", s.tenant = $tenant, o.tenant = $tenant" if tenant else ""
+    edge = "r:KNOWS {tenant: $tenant}" if tenant else "r:KNOWS"
+    edge_set = (
+        "SET r += $props" if tenant else
+        "FOREACH (_ IN CASE WHEN r.tenant IS NULL THEN [1] ELSE [] END | SET r += $props)"
+    )
+    assert session.calls == [(
+        f"MERGE (s:Entity {{name: $subject{node_key}}}) "
+        f"MERGE (o:Entity {{name: $obj{node_key}}}) "
+        "SET s.valid_until = coalesce(s.valid_until, 'current'), "
+        f"    o.valid_until = coalesce(o.valid_until, 'current'){node_set}, "
+        "    s.name_lower = $subject_lower, o.name_lower = $obj_lower "
+        f"MERGE (s)-[{edge}]->(o) {edge_set}",
+        {
+            "subject": "Alice", "obj": "Bob", "subject_lower": "alice", "obj_lower": "bob",
+            "props": {"valid_until": "current", **({"tenant": tenant} if tenant else {})},
+            **({"tenant": tenant} if tenant else {}),
+        },
+    )]
+
+
+def test_add_triple_return_depends_on_keep_closed():
+    store = _store_with(_RecordingSession(rows=[{"kept_closed": True}]))
+    assert store.add_triple("Alice", "KNOWS", "Bob") is None
+    assert store.add_triple("Alice", "KNOWS", "Bob", keep_closed=True) is True
+
+
+@pytest.mark.parametrize("tenant", [None, "acme"])
+@pytest.mark.parametrize("kept", [True, False])
+def test_keep_closed_query_and_params(tenant, kept):
+    session = _RecordingSession(rows=[{"kept_closed": kept}])
+    store = _store_with(session)
+    assert store.add_triple(
+        "Alice", "KNOWS", "Bob", valid_until="2026-01-01", tenant=tenant, keep_closed=True,
+    ) is kept
+    [(query, params)] = session.calls
+    merge = "MERGE (s)-[r:KNOWS"
+    merge += " {tenant: $tenant}]->(o) " if tenant else "]->(o) "
+    assert merge in query
+    owned = "" if tenant else "r.tenant IS NULL AND "
+    assert query.endswith(
+        f"WITH DISTINCT r, CASE WHEN {owned}"
+        "r.valid_until IS NOT NULL AND r.valid_until <> 'current' "
+        "THEN true ELSE false END AS kept_closed "
+        f"FOREACH (_ IN CASE WHEN {owned}NOT kept_closed THEN [1] ELSE [] END | SET r += $props) "
+        "RETURN count(CASE WHEN kept_closed THEN 1 ELSE null END) > 0 AS kept_closed"
+    )
+    assert params == {
+        "subject": "Alice", "obj": "Bob", "subject_lower": "alice", "obj_lower": "bob",
+        "props": {"valid_until": "2026-01-01", **({"tenant": tenant} if tenant else {})},
+        **({"tenant": tenant} if tenant else {}),
+    }
 
 
 def test_query_triples_scoped_confines_both_endpoints():
