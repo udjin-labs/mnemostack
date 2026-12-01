@@ -169,7 +169,9 @@ to OpenAI. A weak-recall retry and the recall performed by
 candidates. OpenAI bills each call at about the price of its input tokens.
 Decisions scores up to the arm depth (20 by default, capped at 400) and kept
 updated facts in the correct order more often than the LLM reranker on the
-update cases measured. Search works with `llm.provider: none`.
+update cases measured. If answer quality matters more than cost, consider it
+with `recall.arm_depth: 50`. The deployment guide has the measured gain, the
+cost and the limits. Search works with `llm.provider: none`.
 See [deployment settings](deployment.md#openai-decisions-reranking).
 
 ### Existing collection with a custom embedding provider

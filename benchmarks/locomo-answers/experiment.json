@@ -1,0 +1,51 @@
+{
+  "settings_hash": "c14956a951338675d2ab9382c805b4b4f928c035f8b775a77384f4823ff41d39",
+  "settings": {
+    "version": "3.6.0",
+    "dataset": "benchmarks/datasets/locomo10.json",
+    "categories": [
+      1,
+      2,
+      3,
+      4
+    ],
+    "window": 3,
+    "recall_limit": 25,
+    "max_memories": 25,
+    "depths": {
+      "A": null,
+      "B": 50
+    },
+    "rerank_mode": "relevant_only",
+    "retrievers": [
+      "vector",
+      "native_bm25",
+      "temporal"
+    ],
+    "pipeline": "full, fresh per arm/question",
+    "clock": "last session + 1 day UTC",
+    "query_expansion": false,
+    "embedding": "text-embedding-3-small",
+    "llm": "gpt-6-luna",
+    "host": "https://api.openai.com",
+    "chat_output_limit": 2048,
+    "decisions_output_per_question": 8,
+    "prices_nano_per_token": {
+      "chat": [
+        100,
+        500
+      ],
+      "decisions": [
+        100,
+        500
+      ],
+      "embeddings": [
+        20,
+        0
+      ]
+    },
+    "attempts": 3,
+    "pilot": "conv-30",
+    "hard_cap_usd": 8.0
+  }
+}

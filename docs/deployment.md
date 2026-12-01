@@ -800,6 +800,20 @@ facts in the correct order more often than the LLM reranker on the update
 cases measured. If the call fails, recall keeps the pre-rerank order and
 reports `reranker:fallback` in `degraded`.
 
+If answer quality matters more than cost, consider Decisions with
+`recall.arm_depth: 50`, and test it on your own data. In a
+[paired LoCoMo test](https://github.com/udjin-labs/mnemostack/blob/main/benchmarks/locomo-answers/README.md)
+with mnemostack 3.6.0 and up to 25 memories per answer, it gave 69.9% strictly
+correct answers. The default depth and LLM reranker gave 67.7%. Across 1,540
+questions, the exact McNemar test gives p = 0.0055. A check added after the
+run compares the 10 conversations as whole groups and gives p = 0.0547, so the
+evidence for other conversations is suggestive, not conclusive. Reranking cost
+about $0.0013 per question, and the LLM reranker with the same model cost about
+$0.0003. The test changed the depth and the reranker together, was in English
+only, and used the same model to write and judge the answers. It did not test
+depth 50 without Decisions. Decisions stays opt-in, because it needs an OpenAI
+key and sends candidate text to OpenAI.
+
 ### Lexical search beyond the in-process BM25
 
 The in-process lexical arm (BM25 over `bm25_paths`) holds its corpus

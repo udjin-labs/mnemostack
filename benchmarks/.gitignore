@@ -2,3 +2,10 @@
 datasets/
 results/
 locomo_compare_results.json
+
+# Paired answer test: unpacked evidence, source snapshot and new runs
+locomo-answers/results.jsonl
+locomo-answers/ledger.jsonl
+locomo-answers/run.lock
+locomo-answers/src-3.6.0/
+locomo-answers-rerun/

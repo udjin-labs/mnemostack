@@ -146,6 +146,10 @@ output file for each run; the runner refuses to overwrite an existing report.
       --needles 30 --output /tmp/synth.json
   ```
 
+- [`locomo-answers/`](locomo-answers/README.md): a paired answer test of
+  Decisions with depth 50 against the default depth and reranker, with the per-question
+  verdicts, the request ledger and commands to recompute the result.
+
 The first three honour `LOCOMO_DATASET` for the dataset path.
 
 ## Notes on evaluation protocol
