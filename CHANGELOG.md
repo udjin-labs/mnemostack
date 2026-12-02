@@ -6,6 +6,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [3.7.0] - 2026-12-02
+
 ### Added
 - Retract one graph triple per call with `POST /triples/invalidate` or
   `mnemostack_graph_invalidate`.
