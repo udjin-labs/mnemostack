@@ -1373,14 +1373,12 @@ class VectorStore:
         guard ``index --refresh-payloads`` uses), so one indexing root cannot
         invalidate another's chunks. Returns the number of points updated.
 
-        Scope: this writes the Qdrant vector payload, so recall's vector and
-        temporal retrievers (which read Qdrant live) honor it immediately. A
-        BM25 retriever is an in-memory index built at startup — it reflects an
-        invalidation only after its corpus is rebuilt, and only when that
-        corpus was built from Qdrant payloads (``BM25Retriever.from_qdrant``).
-        A file-backed BM25 corpus (``bm25_paths``) carries no validity keys and
-        is not filtered; build BM25 from Qdrant if lexical search must respect
-        invalidation.
+        Vector, temporal, and ``BM25Retriever.from_qdrant`` searches check
+        live Qdrant payloads, so they honor invalidation immediately.
+        A file-backed BM25 corpus (``bm25_paths``) uses its own metadata.
+        With ``from_qdrant``, call ``refresh()`` to index new or edited text.
+        For live collections with a scored Qdrant text index, use
+        ``text_search: native_bm25``.
         """
         if isinstance(ids, (str, int)):
             ids = [ids]

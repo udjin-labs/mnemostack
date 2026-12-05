@@ -202,6 +202,12 @@ retriever = BM25Retriever.from_qdrant(client, "memory",
                                       tokenizer=snowball_analyzer("german"))
 ```
 
+Search validates candidates against live Qdrant, so the next search excludes
+documents that were deleted, retracted, moved to another tenant, edited, or
+no longer match a filter or the build scope. Call `retriever.refresh()` to pick
+up new documents, new text, and documents that newly match. For live collections
+with a scored Qdrant text index, use `text_search: native_bm25`.
+
 ### Russian-first recipe: lemmatization
 
 For Russian, a lemmatizer (surface form → dictionary form) is often a better

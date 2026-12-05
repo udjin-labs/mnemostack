@@ -1188,8 +1188,9 @@ class Recaller:
                     )
             # MCA prefilters over the BM25 index, which can't be tenant-scoped —
             # skip it under a tenant (same reasoning as BM25 above).
+            mca_trace_kwargs = {"trace": trace} if trace is not None else {}
             mca_hits = (
-                self._mca_hits(query, bm25_fetch, filters)
+                self._mca_hits(query, bm25_fetch, filters, **mca_trace_kwargs)
                 if self.mca_prefilter_enabled and tenant is None
                 else []
             )
@@ -1658,12 +1659,15 @@ class Recaller:
             # Skip MCA under a tenant — it prefilters the BM25 index, which
             # can't be tenant-scoped (same reasoning as the skipped BM25/graph
             # retrievers in _run).
-            if self.mca_prefilter_enabled and tenant is None:
+            def add_mca_hits():
+                if not self.mca_prefilter_enabled or tenant is not None:
+                    return
                 # MCA runs outside the per-retriever _run path, so apply the
                 # same over-fetch + validity filter here — otherwise a stale
                 # exact-token MCA hit could win RRF and only be dropped by the
                 # final safety filter, starving the top-K of current memories.
-                mca_hits = self._mca_hits(query, fetch_limit, filters)
+                mca_trace_kwargs = {"trace": trace} if trace is not None else {}
+                mca_hits = self._mca_hits(query, fetch_limit, filters, **mca_trace_kwargs)
                 mca_hits = [
                     h
                     for h in mca_hits
@@ -1685,9 +1689,11 @@ class Recaller:
                             id_to_result[memory_key(hit.id)] = hit
             deadline = get_deadline(trace)
             if deadline is not None and deadline.expired():
+                add_mca_hits()
                 cast(RecallTrace, trace).mark("recall:deadline")
                 retriever_hits = []
             elif deadline is None or abandoned_workers_full():
+                add_mca_hits()
                 with concurrent.futures.ThreadPoolExecutor(
                     max_workers=max(len(self.retrievers), 1)
                 ) as ex:
@@ -1707,6 +1713,8 @@ class Recaller:
                             futures.append(None)
                     else:
                         futures.append(future)
+                # Give the retriever arms the same budget as MCA validation.
+                add_mca_hits()
                 if refused:
                     with concurrent.futures.ThreadPoolExecutor(max_workers=len(refused)) as ex:
                         for index, retr in refused:
@@ -2022,16 +2030,22 @@ class Recaller:
         query: str,
         limit: int,
         filters: dict[str, Any] | None = None,
+        *,
+        trace: RecallTrace | None = None,
     ) -> list[RecallResult]:
+        from .retrievers import BM25Retriever
+
         bm25 = self.bm25
+        source = None
         if bm25 is None:
             for retriever in self.retrievers:
                 bm25 = getattr(retriever, "bm25", None)
                 if bm25 is not None:
+                    source = retriever
                     break
         if bm25 is None:
             return []
-        return run_mca_prefilter(
+        hits = run_mca_prefilter(
             query,
             bm25,
             limit=limit,
@@ -2039,6 +2053,30 @@ class Recaller:
             timestamp_key=self.timestamp_key,
             numeric_unit=numeric_unit_for(self.timestamp_format),
         )
+        if isinstance(source, BM25Retriever) and getattr(source, "_qdrant_build", None) is not None:
+            # Liveness, text, tenant and scope only: every caller applies
+            # the validity view itself, now on the current payload.
+            try:
+                def validate() -> list[RecallResult]:
+                    return source.validate_ranked_hits(
+                        hits, filters=filters, include_invalidated=True
+                    )
+
+                deadline = get_deadline(trace)
+                if deadline is None:
+                    return validate()
+                return deadline.run(
+                    validate, [], on_timeout=lambda: cast(RecallTrace, trace).mark("recall:deadline")
+                )
+            except Exception as exc:  # noqa: BLE001 — fail open at the recall level
+                logger.warning("recall: arm 'mca' failed during hit validation", exc_info=True)
+                if trace is not None:
+                    trace.retrievers.append(
+                        RetrieverTrace(name="mca", error=f"{type(exc).__name__}: {exc}")
+                    )
+                    trace.mark("retriever:mca:failed")
+                return []
+        return hits
 
     def _vector_fallback_hits(
         self,

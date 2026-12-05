@@ -6,6 +6,14 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed
+- Validate Qdrant-backed in-memory BM25 hits against current payloads and
+  omit deleted, retracted, or edited hits from the default view. Call
+  `refresh()` to rebuild the lexical index with new or edited text.
+  A `BM25Retriever.from_qdrant` search now reads Qdrant and raises when it is
+  unreachable instead of serving the cached copy; a `Recaller` reports that
+  arm as failed and returns the other arms.
+
 ## [3.7.0] - 2026-12-02
 
 ### Added

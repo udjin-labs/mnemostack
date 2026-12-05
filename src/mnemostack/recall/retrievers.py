@@ -19,6 +19,7 @@ import logging
 import re
 import threading
 import time
+from _thread import LockType
 from abc import ABC, abstractmethod
 from calendar import monthrange
 from collections import defaultdict
@@ -45,6 +46,7 @@ from .pipeline.stages import STOPWORDS
 from .recaller import RecallResult
 from .validity import (
     graph_as_of_predicate,
+    keep_payload,
     numeric_unit_for,
     parse_payload_instant,
     parses_as_iso,
@@ -331,11 +333,20 @@ def _with_timestamp_range_filter(
     newer_than: str | int | float | None,
     older_than: str | int | float | None,
     timestamp_key: str = "timestamp",
+    timestamp_format: str = "iso",
 ) -> Any | None:
     if newer_than is None and older_than is None:
         return scroll_filter
     if Filter is None or FieldCondition is None or DatetimeRange is None:
         raise RuntimeError("qdrant-client is required for timestamp range filters")
+
+    converted = convert_timestamp_filter(
+        {timestamp_key: {"gte": newer_than, "lte": older_than}},
+        timestamp_key=timestamp_key,
+        timestamp_format=timestamp_format,
+    )
+    window = (converted or {})[timestamp_key]
+    newer_than, older_than = window.get("gte"), window.get("lte")
 
     # Numeric bounds → numeric Range (an epoch payload field never matches a
     # DatetimeRange); string bounds → DatetimeRange, as before. Mirrors
@@ -460,6 +471,7 @@ def bm25_docs_from_qdrant(
     tokenizer: Tokenizer | None = None,
     timestamp_key: str = "timestamp",
     timestamp_format: str = "iso",
+    _native_ids: dict[str | int, str | int] | None = None,
 ) -> list[BM25Doc]:
     """Create BM25 documents from Qdrant payload text.
 
@@ -500,19 +512,12 @@ def bm25_docs_from_qdrant(
     """
     docs: list[BM25Doc] = []
     offset = None
-    if newer_than is not None or older_than is not None:
-        # The window bounds must live in the collection's own domain — an ISO
-        # window over a numeric field builds a DatetimeRange that matches
-        # nothing and silently loads an EMPTY corpus.
-        converted = convert_timestamp_filter(
-            {timestamp_key: {"gte": newer_than, "lte": older_than}},
-            timestamp_key=timestamp_key,
-            timestamp_format=timestamp_format,
-        )
-        window = (converted or {})[timestamp_key]
-        newer_than, older_than = window.get("gte"), window.get("lte")
     effective_filter = _with_timestamp_range_filter(
-        scroll_filter, newer_than=newer_than, older_than=older_than, timestamp_key=timestamp_key
+        scroll_filter,
+        newer_than=newer_than,
+        older_than=older_than,
+        timestamp_key=timestamp_key,
+        timestamp_format=timestamp_format,
     )
     while limit is None or len(docs) < limit:
         current_limit = batch_size if limit is None else min(batch_size, limit - len(docs))
@@ -539,21 +544,14 @@ def bm25_docs_from_qdrant(
             # dedups by exact id equality, so a stringified copy of a dense
             # hit's integer id would double the memory instead of boosting it.
             native_id = getattr(point, "id", len(docs))
-            qdrant_id = str(native_id)
-            doc_payload = dict(payload)
-            doc_payload.setdefault("qdrant_id", qdrant_id)
-            # Only set a source when one actually exists — Qdrant points often
-            # carry neither key, and writing source=None poisons every
-            # consumer that does payload.get("source", "") expecting a string.
-            src = payload.get("source_file") or payload.get("source")
-            if src is not None:
-                doc_payload.setdefault("source", src)
-            doc_id = native_id if id_prefix is None else f"bm25:{id_prefix}:{qdrant_id}"
+            doc_id = native_id if id_prefix is None else f"bm25:{id_prefix}:{native_id}"
+            if _native_ids is not None:
+                _native_ids[doc_id] = native_id
             docs.append(
                 BM25Doc(
                     id=doc_id,
                     text=text,
-                    payload=doc_payload,
+                    payload=_bm25_qdrant_payload(payload, native_id),
                     tokens=(tokenizer or tokenize)(text),
                 )
             )
@@ -562,6 +560,15 @@ def bm25_docs_from_qdrant(
         if offset is None:
             break
     return docs
+
+
+def _bm25_qdrant_payload(payload: dict[str, Any], native_id: str | int) -> dict[str, Any]:
+    result = dict(payload)
+    result.setdefault("qdrant_id", str(native_id))
+    source = payload.get("source_file") or payload.get("source")
+    if source is not None:
+        result.setdefault("source", source)
+    return result
 
 
 class QdrantSparseRetriever(Retriever):
@@ -770,6 +777,12 @@ class BM25Retriever(Retriever):
     #: (the recaller skips it under a tenant). A corpus scrolled from Qdrant
     #: payloads DOES carry tenant_id — from_qdrant flips this on.
     accepts_tenant = False
+    accepts_as_of = False
+    accepts_include_invalidated = False
+
+    _qdrant_build: dict[str, Any] | None = None
+    _generation_lock: LockType
+    _refresh_lock: LockType
 
     def __init__(
         self,
@@ -804,7 +817,7 @@ class BM25Retriever(Retriever):
         # An in-memory corpus can answer the fail-closed tenant probe
         # exactly, from the very documents it searches — whether built from
         # files, from caller-supplied tenant-tagged docs, or from a Qdrant
-        # snapshot (points deleted since the load stay searchable here).
+        # snapshot.
         self.tenant_probe_store = _DocsTenantProbe(docs)
         self._set_name(name)
         #: The one payload key whose range filters may cross timestamp domains
@@ -844,6 +857,11 @@ class BM25Retriever(Retriever):
         Qdrant payloads, this helper builds the BM25 corpus directly from those
         payloads without requiring a duplicate markdown export.
 
+        Each search validates candidates against live Qdrant payloads. Call
+        ``refresh()`` to index new or edited text and newly eligible documents.
+        For live indexing, use ``text_search: native_bm25`` with a scored
+        Qdrant text index.
+
         Args:
             client: ``qdrant_client.QdrantClient``-compatible object.
             collection_name: Qdrant collection to scroll.
@@ -872,20 +890,28 @@ class BM25Retriever(Retriever):
         Returns:
             BM25Retriever over the collected Qdrant payload chunks.
         """
-        docs = bm25_docs_from_qdrant(
-            client,
-            collection_name,
-            scroll_filter=scroll_filter,
+        build = dict(
+            client=client,
+            collection_name=collection_name,
+            scroll_filter=_with_timestamp_range_filter(
+                scroll_filter,
+                newer_than=newer_than,
+                older_than=older_than,
+                timestamp_key=timestamp_key,
+                timestamp_format=timestamp_format,
+            ),
             limit=limit,
             batch_size=batch_size,
             text_key=text_key,
             id_prefix=id_prefix,
             payload_filter=payload_filter,
-            newer_than=newer_than,
-            older_than=older_than,
             tokenizer=tokenizer,
             timestamp_key=timestamp_key,
             timestamp_format=timestamp_format,
+        )
+        native_ids: dict[str | int, str | int] = {}
+        docs = bm25_docs_from_qdrant(
+            **build, _native_ids=native_ids if id_prefix is not None else None
         )
         retriever = cls(
             docs=docs,
@@ -897,9 +923,156 @@ class BM25Retriever(Retriever):
             # Qdrant payloads carry tenant_id — this corpus CAN be scoped.
             tenant_aware=True,
         )
+        retriever._qdrant_build = build
+        retriever._native_ids = native_ids
+        retriever._generation_lock = threading.Lock()
+        retriever._refresh_lock = threading.Lock()
+        retriever.accepts_as_of = True
+        retriever.accepts_include_invalidated = True
         return retriever
 
-    def search(self, query, limit=20, filters=None, tenant=None):
+    def refresh(self) -> None:
+        """Rebuild a Qdrant-backed index with the original build arguments."""
+        build = self._qdrant_build
+        if build is None:
+            raise ValueError("refresh requires a retriever built with from_qdrant")
+        with self._refresh_lock:
+            native_ids: dict[str | int, str | int] = {}
+            docs = bm25_docs_from_qdrant(
+                **build, _native_ids=native_ids if build["id_prefix"] is not None else None
+            )
+            index = BM25(docs, tokenizer=build["tokenizer"] or tokenize, retokenize=False)
+            probe = _DocsTenantProbe(docs)
+            with self._generation_lock:
+                self.bm25, self._native_ids, self.tenant_probe_store = index, native_ids, probe
+
+    def _search_qdrant(
+        self,
+        query: str,
+        limit: int,
+        filters: dict[str, Any] | None,
+        tenant: str | None,
+        as_of: str | None,
+        include_invalidated: bool,
+    ) -> list[RecallResult]:
+        from ..vector.qdrant import TENANT_ID_KEY
+
+        if limit <= 0:
+            return []
+        with self._generation_lock:
+            index, native_ids = self.bm25, self._native_ids
+
+        numeric_unit = numeric_unit_for(self.timestamp_format)
+
+        def indexed_matches(doc: BM25Doc) -> bool:
+            return (
+                tenant is None or (doc.payload or {}).get(TENANT_ID_KEY) == tenant
+            ) and payload_matches(
+                doc.payload, filters, timestamp_key=self.timestamp_key, numeric_unit=numeric_unit
+            )
+
+        predicate = indexed_matches if filters or tenant is not None else None
+        hits: list[RecallResult] = []
+        start = 0
+        stop = min(limit * 2, len(index.docs))
+        while start < stop:
+            candidates = index.search(query, limit=stop, predicate=predicate)
+            batch = [
+                RecallResult(doc.id, doc.text, score, doc.payload or {}, [self.name])
+                for doc, score in candidates[start:stop]
+            ]
+            hits.extend(
+                self.validate_ranked_hits(
+                    batch,
+                    filters=filters,
+                    as_of=as_of,
+                    include_invalidated=include_invalidated,
+                    native_ids=native_ids,
+                )
+            )
+            if len(hits) >= limit or len(candidates) < stop:
+                break
+            start, stop = stop, min(stop * 2, len(index.docs))
+        return hits[:limit]
+
+    def validate_ranked_hits(
+        self,
+        hits: list[RecallResult],
+        *,
+        filters: dict[str, Any] | None = None,
+        as_of: str | None = None,
+        include_invalidated: bool = False,
+        native_ids: dict[str | int, str | int] | None = None,
+    ) -> list[RecallResult]:
+        """Validate ranked Qdrant hits in one batch and retain their scores and sources."""
+        build = self._qdrant_build
+        if build is None or not hits:
+            return hits
+
+        from ..vector.qdrant import TENANT_ID_KEY
+
+        if native_ids is None:
+            with self._generation_lock:
+                native_ids = self._native_ids
+        if build["id_prefix"] is None:
+            batch = [(hit, hit.id) for hit in hits]
+        else:
+            batch = [(hit, native_ids[hit.id]) for hit in hits if hit.id in native_ids]
+        if not batch:
+            return []
+
+        ids = [native_id for _, native_id in batch]
+        scope_filter = build["scroll_filter"]
+        if scope_filter is None:
+            points = build["client"].retrieve(
+                collection_name=build["collection_name"],
+                ids=ids,
+                with_payload=True,
+                with_vectors=False,
+            )
+        else:
+            from qdrant_client.models import Filter, HasIdCondition
+
+            points, _ = build["client"].scroll(
+                collection_name=build["collection_name"],
+                scroll_filter=Filter(must=[HasIdCondition(has_id=list(ids)), scope_filter]),
+                limit=len(ids),
+                with_payload=True,
+                with_vectors=False,
+            )
+
+        payloads = {point.id: dict(point.payload or {}) for point in points}
+        text_key = build["text_key"]
+        payload_filter = build["payload_filter"]
+        numeric_unit = numeric_unit_for(self.timestamp_format)
+        validated: list[RecallResult] = []
+        for hit, native_id in batch:
+            current = payloads.get(native_id)
+            if current is None or current.get(text_key) != hit.text:
+                continue
+            # The tenant probe describes the indexed corpus. Tenantless
+            # searches also exclude points whose tenant has changed.
+            if current.get(TENANT_ID_KEY) != hit.payload.get(TENANT_ID_KEY):
+                continue
+            if payload_filter is not None and not payload_filter(current):
+                continue
+            payload = _bm25_qdrant_payload(current, native_id)
+            if not payload_matches(
+                payload, filters, timestamp_key=self.timestamp_key, numeric_unit=numeric_unit
+            ) or not keep_payload(payload, as_of=as_of, include_invalidated=include_invalidated):
+                continue
+            validated.append(
+                RecallResult(hit.id, current[text_key], hit.score, deepcopy(payload), hit.sources)
+            )
+        return validated
+
+    def search(
+        self, query, limit=20, filters=None, tenant=None, *, as_of=None, include_invalidated=False
+    ):
+        if self._qdrant_build is not None:
+            return self._search_qdrant(
+                query, limit, filters, tenant, as_of, include_invalidated
+            )
         # Same filter semantics the vector store applies natively. Without
         # this, a fused recall with filters= mixed unfiltered BM25 candidates
         # into the output — in multi-tenant deployments that is an isolation
