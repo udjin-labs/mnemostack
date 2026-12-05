@@ -2,15 +2,27 @@
 
 import json
 import threading
+from importlib import import_module
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
+from unittest.mock import patch
 from urllib.request import Request
 
 import pytest
-import rejudge as judge
 
-first = judge.first
+# Import the archived scripts without leaking the rejudge price override.
+with pytest.MonkeyPatch.context() as mp:
+    mp.syspath_prepend(str(Path(__file__).resolve().parents[1] / "locomo-answers"))
+    first = import_module("locomo_answers")
+    with patch.dict(first.PRICES):
+        judge = import_module("rejudge")
+        SCRIPT_CHAT_PRICE = first.PRICES["chat"]
+
+
+@pytest.fixture(autouse=True)
+def rejudge_prices(monkeypatch):
+    monkeypatch.setitem(first.PRICES, "chat", (2000, 10000))
 
 
 @pytest.fixture
@@ -20,6 +32,7 @@ def directory():
 
 
 def test_prices_before_ledger_pricing(directory):
+    assert SCRIPT_CHAT_PRICE == (2000, 10000)
     assert first.PRICES["chat"] == (2000, 10000)
     path = directory / "ledger.jsonl"
     ledger = first.Ledger(path, judge.HARD_CAP)
