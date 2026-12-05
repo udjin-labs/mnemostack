@@ -1188,8 +1188,9 @@ class Recaller:
                     )
             # MCA prefilters over the BM25 index, which can't be tenant-scoped —
             # skip it under a tenant (same reasoning as BM25 above).
+            mca_trace_kwargs = {"trace": trace} if trace is not None else {}
             mca_hits = (
-                self._mca_hits(query, bm25_fetch, filters)
+                self._mca_hits(query, bm25_fetch, filters, **mca_trace_kwargs)
                 if self.mca_prefilter_enabled and tenant is None
                 else []
             )
@@ -1663,7 +1664,8 @@ class Recaller:
                 # same over-fetch + validity filter here — otherwise a stale
                 # exact-token MCA hit could win RRF and only be dropped by the
                 # final safety filter, starving the top-K of current memories.
-                mca_hits = self._mca_hits(query, fetch_limit, filters)
+                mca_trace_kwargs = {"trace": trace} if trace is not None else {}
+                mca_hits = self._mca_hits(query, fetch_limit, filters, **mca_trace_kwargs)
                 mca_hits = [
                     h
                     for h in mca_hits
@@ -2022,16 +2024,22 @@ class Recaller:
         query: str,
         limit: int,
         filters: dict[str, Any] | None = None,
+        *,
+        trace: RecallTrace | None = None,
     ) -> list[RecallResult]:
+        from .retrievers import BM25Retriever
+
         bm25 = self.bm25
+        source = None
         if bm25 is None:
             for retriever in self.retrievers:
                 bm25 = getattr(retriever, "bm25", None)
                 if bm25 is not None:
+                    source = retriever
                     break
         if bm25 is None:
             return []
-        return run_mca_prefilter(
+        hits = run_mca_prefilter(
             query,
             bm25,
             limit=limit,
@@ -2039,6 +2047,20 @@ class Recaller:
             timestamp_key=self.timestamp_key,
             numeric_unit=numeric_unit_for(self.timestamp_format),
         )
+        if isinstance(source, BM25Retriever):
+            # Liveness, text, tenant and scope only: every caller applies
+            # the validity view itself, now on the current payload.
+            try:
+                return source.validate_ranked_hits(hits, filters=filters, include_invalidated=True)
+            except Exception as exc:  # noqa: BLE001 — fail open at the recall level
+                logger.warning("recall: arm 'mca' failed during hit validation", exc_info=True)
+                if trace is not None:
+                    trace.retrievers.append(
+                        RetrieverTrace(name="mca", error=f"{type(exc).__name__}: {exc}")
+                    )
+                    trace.mark("retriever:mca:failed")
+                return []
+        return hits
 
     def _vector_fallback_hits(
         self,

@@ -1,13 +1,25 @@
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from datetime import datetime, timezone
+from threading import Event
 from types import SimpleNamespace
 
+import pytest
+from qdrant_client import QdrantClient, models
+
 from mnemostack.recall import BM25Retriever, Recaller, RecallResult, bm25_docs_from_qdrant
+from mnemostack.recall.trace import RecallTrace
 
 
 class FakeQdrantClient:
     def __init__(self, points):
         self.points = points
         self.calls = []
+        self.retrieve_calls = []
+
+    def retrieve(self, *, collection_name, ids, with_payload, with_vectors):
+        self.retrieve_calls.append((collection_name, ids, with_payload, with_vectors))
+        return [item for item in self.points if item.id in ids]
 
     def scroll(self, **kwargs):
         self.calls.append(kwargs)
@@ -288,3 +300,313 @@ def test_bm25_from_qdrant_combined_time_filter():
     assert [doc.id for doc in docs] == ["inside"]
     condition = client.calls[0]["scroll_filter"].must[0]
     assert condition.key == "timestamp"
+
+
+def test_bm25_from_qdrant_retraction_and_restore_use_live_validity():
+    item = point(1, {"text": "recall", "valid_from": "2026-04-01T00:00:00Z"})
+    client = FakeQdrantClient([item])
+    retriever = BM25Retriever.from_qdrant(client, "memory")
+    recaller = Recaller(retrievers=[retriever])
+
+    item.payload.update(
+        invalidated_at="2026-04-20T00:00:00Z", valid_until="2026-04-20T00:00:00Z"
+    )
+    assert retriever.search("recall") == []
+    assert recaller.recall("recall") == []
+    assert [h.id for h in recaller.recall("recall", include_invalidated=True)] == [1]
+    assert [h.id for h in recaller.recall("recall", as_of="2026-04-15T00:00:00Z")] == [1]
+    assert retriever.search("recall", as_of="2026-04-25T00:00:00Z") == []
+
+    del item.payload["invalidated_at"]
+    del item.payload["valid_until"]
+    assert [h.id for h in retriever.search("recall")] == [1]
+
+
+def test_bm25_from_qdrant_refills_after_deleted_candidates():
+    client = FakeQdrantClient([point(i, {"text": "recall"}) for i in range(5)])
+    retriever = BM25Retriever.from_qdrant(client, "memory")
+
+    del client.points[:2]
+
+    assert [h.id for h in retriever.search("recall", limit=1)] == [2]
+    assert [ids for _, ids, _, _ in client.retrieve_calls] == [[0, 1], [2, 3]]
+
+
+def test_bm25_from_qdrant_filters_and_returns_current_metadata():
+    item = point(1, {"text": "recall", "source_file": "old.md", "enabled": True})
+    client = FakeQdrantClient([item])
+    retriever = BM25Retriever.from_qdrant(client, "memory", payload_filter=lambda p: p["enabled"])
+
+    item.payload["source_file"] = "new.md"
+    assert retriever.search("recall", filters={"source": "old.md"}) == []
+    assert retriever.search("recall", filters={"source": "new.md"}) == []
+    [hit] = retriever.search("recall")
+    assert hit.payload == {**item.payload, "source": "new.md", "qdrant_id": "1"}
+
+    retriever.refresh()
+    [hit] = retriever.search("recall", filters={"source": "new.md"})
+    assert hit.payload == {**item.payload, "source": "new.md", "qdrant_id": "1"}
+
+    item.payload["enabled"] = False
+    assert retriever.search("recall") == []
+
+
+def test_bm25_from_qdrant_rejects_tenant_move_and_refreshes_probe():
+    item = point(1, {"text": "recall", "tenant_id": "old"})
+    client = FakeQdrantClient([item])
+    retriever = BM25Retriever.from_qdrant(client, "memory")
+
+    item.payload["tenant_id"] = "new"
+    assert retriever.search("recall", tenant="old") == []
+    assert retriever.search("recall", tenant="new") == []
+    assert retriever.search("recall") == []
+    retriever.refresh()
+    assert retriever.tenant_probe_store.tenant_sample() == ["new"]
+    assert [h.id for h in retriever.search("recall", tenant="new")] == [1]
+
+
+def test_bm25_from_qdrant_ignores_reused_ids_until_refresh():
+    client = FakeQdrantClient([point(1, {"text": "old recall"})])
+    retriever = BM25Retriever.from_qdrant(client, "memory")
+
+    client.points[0] = point(1, {"text": "replacement recall"})
+    assert retriever.search("old") == []
+    assert retriever.search("recall") == []
+    assert retriever.search("replacement") == []
+    retriever.refresh()
+    assert [h.text for h in retriever.search("replacement")] == ["replacement recall"]
+
+
+def test_bm25_from_qdrant_resolves_prefixed_ids_to_native_types():
+    uuid = "6e2705c3-3bff-4c3a-8f0c-a60f48c91b2e"
+    client = FakeQdrantClient([
+        point(1, {"text": "recall", "qdrant_id": "custom"}),
+        point(uuid, {"text": "recall"}),
+    ])
+    retriever = BM25Retriever.from_qdrant(client, "memory", id_prefix="archive:chat")
+
+    assert [h.id for h in retriever.search("recall")] == [
+        "bm25:archive:chat:1",
+        f"bm25:archive:chat:{uuid}",
+    ]
+    assert client.retrieve_calls == [("memory", [1, uuid], True, False)]
+
+
+@pytest.fixture
+def local_qdrant():
+    with closing(QdrantClient(":memory:")) as client:
+        client.create_collection("memory", vectors_config={})
+        client.upsert(
+            "memory",
+            [
+                models.PointStruct(
+                    id=pid,
+                    vector={},
+                    payload={
+                        "text": "recall",
+                        "chunk_type": "transcript",
+                        "timestamp": "2026-04-20T00:00:00Z",
+                    },
+                )
+                for pid in (1, 2)
+            ],
+        )
+        yield client
+
+
+@pytest.mark.parametrize(
+    ("build_options", "updated_payload"),
+    [
+        (
+            {
+                "scroll_filter": models.Filter(
+                    must=[
+                        models.FieldCondition(
+                            key="chunk_type", match=models.MatchValue(value="transcript")
+                        )
+                    ]
+                )
+            },
+            {"chunk_type": "note"},
+        ),
+        (
+            {"newer_than": "2026-04-10T00:00:00Z"},
+            {"timestamp": "2026-04-01T00:00:00Z"},
+        ),
+    ],
+    ids=["scroll-filter", "timestamp-window"],
+)
+def test_bm25_from_qdrant_rechecks_build_scope(local_qdrant, build_options, updated_payload):
+    retriever = BM25Retriever.from_qdrant(local_qdrant, "memory", **build_options)
+    assert {hit.id for hit in retriever.search("recall")} == {1, 2}
+
+    local_qdrant.set_payload("memory", payload=updated_payload, points=[1])
+
+    assert [hit.id for hit in retriever.search("recall")] == [2]
+    retriever.refresh()
+    assert [hit.id for hit in retriever.search("recall")] == [2]
+
+
+def test_bm25_from_qdrant_retrieves_unscoped_candidates(local_qdrant, monkeypatch):
+    retrieve = local_qdrant.retrieve
+    calls = []
+
+    def record_retrieve(**kwargs):
+        calls.append(kwargs)
+        return retrieve(**kwargs)
+
+    monkeypatch.setattr(local_qdrant, "retrieve", record_retrieve)
+    retriever = BM25Retriever.from_qdrant(local_qdrant, "memory")
+
+    assert {hit.id for hit in retriever.search("recall")} == {1, 2}
+    assert len(calls) == 1
+    assert set(calls[0]["ids"]) == {1, 2}
+
+
+def test_bm25_from_qdrant_propagates_store_errors(monkeypatch):
+    client = FakeQdrantClient([point(1, {"text": "recall"})])
+    retriever = BM25Retriever.from_qdrant(client, "memory")
+
+    def fail(**kwargs):
+        raise OSError("store unavailable")
+
+    monkeypatch.setattr(client, "retrieve", fail)
+    with pytest.raises(OSError, match="store unavailable"):
+        retriever.search("recall")
+
+
+def test_bm25_from_qdrant_refresh_indexes_insert_and_edit_with_original_options():
+    item = point(1, {"body": "old"})
+    client = FakeQdrantClient([item])
+    retriever = BM25Retriever.from_qdrant(
+        client, "archive", text_key="body", batch_size=1, tokenizer=lambda text: [text.lower()]
+    )
+
+    item.payload["body"] = "Edited"
+    client.points.append(point(2, {"body": "Inserted"}))
+    assert retriever.search("edited") == []
+    assert retriever.search("inserted") == []
+
+    retriever.refresh()
+
+    assert [h.text for h in retriever.search("edited")] == ["Edited"]
+    assert [h.text for h in retriever.search("inserted")] == ["Inserted"]
+    assert all(call["limit"] == 1 for call in client.calls)
+    assert all(call["collection_name"] == "archive" for call in client.calls)
+
+
+def test_bm25_from_qdrant_search_completes_during_refresh_scroll(monkeypatch):
+    client = FakeQdrantClient([point(1, {"text": "existing recall"})])
+    retriever = BM25Retriever.from_qdrant(client, "memory")
+    client.points.append(point(2, {"text": "inserted recall"}))
+    scroll_started = Event()
+    release_scroll = Event()
+    scroll = client.scroll
+
+    def blocked_scroll(**kwargs):
+        scroll_started.set()
+        assert release_scroll.wait(timeout=5), "refresh scroll was not released"
+        return scroll(**kwargs)
+
+    monkeypatch.setattr(client, "scroll", blocked_scroll)
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        refresh = executor.submit(retriever.refresh)
+        try:
+            assert scroll_started.wait(timeout=2), "refresh did not reach scroll"
+            search = executor.submit(retriever.search, "recall")
+            assert [hit.id for hit in search.result(timeout=2)] == [1]
+        finally:
+            release_scroll.set()
+        refresh.result(timeout=2)
+
+    assert [hit.id for hit in retriever.search("inserted")] == [2]
+
+
+def test_bm25_from_qdrant_prefilters_small_tenant_before_overfetch():
+    client = FakeQdrantClient([
+        *(point(i, {"text": "recall", "tenant_id": "large"}) for i in range(100)),
+        point(100, {"text": "recall", "tenant_id": "small"}),
+    ])
+    retriever = BM25Retriever.from_qdrant(client, "memory")
+
+    assert [h.id for h in retriever.search("recall", limit=1, tenant="small")] == [100]
+    assert client.retrieve_calls == [("memory", [100], True, False)]
+
+
+def test_bm25_from_qdrant_prefilters_project_before_top_k(local_qdrant):
+    local_qdrant.upsert(
+        "memory",
+        [
+            models.PointStruct(
+                id=pid,
+                vector={},
+                payload={
+                    "text": "recall" if pid < 60 else "recall with many extra words",
+                    "project": "a" if pid < 60 else "b",
+                },
+            )
+            for pid in range(10, 61)
+        ],
+    )
+    retriever = BM25Retriever.from_qdrant(local_qdrant, "memory")
+
+    assert [hit.id for hit in retriever.search("recall", limit=5, filters={"project": "b"})] == [60]
+
+
+def test_bm25_from_qdrant_refills_past_thirty_deleted_hits(local_qdrant):
+    local_qdrant.upsert(
+        "memory",
+        [
+            models.PointStruct(
+                id=pid,
+                vector={},
+                payload={"text": "identifier" if pid < 40 else "identifier with many extra words"},
+            )
+            for pid in range(10, 41)
+        ],
+    )
+    retriever = BM25Retriever.from_qdrant(local_qdrant, "memory")
+    local_qdrant.delete("memory", points_selector=list(range(10, 40)))
+
+    assert [hit.id for hit in retriever.search("identifier", limit=1)] == [40]
+
+
+def test_mca_validates_qdrant_hits_after_retraction_and_deletion(local_qdrant):
+    local_qdrant.set_payload("memory", payload={"text": "api_key_rotation"}, points=[1, 2])
+    retriever = BM25Retriever.from_qdrant(local_qdrant, "memory", id_prefix="archive")
+    recaller = Recaller(retrievers=[retriever], mca_prefilter=True)
+    expected = {"bm25:archive:1", "bm25:archive:2"}
+    assert {hit.id for hit in recaller.recall("api_key_rotation")} == expected
+
+    local_qdrant.set_payload(
+        "memory",
+        payload={"invalidated_at": "2026-04-20T00:00:00Z", "valid_until": "2026-04-20T00:00:00Z"},
+        points=[1],
+    )
+    local_qdrant.delete("memory", points_selector=[2])
+
+    assert recaller.recall("api_key_rotation") == []
+    assert [
+        hit.id for hit in recaller.recall("api_key_rotation", include_invalidated=True)
+    ] == ["bm25:archive:1"]
+
+
+def test_mca_drops_qdrant_hits_when_validation_fails(local_qdrant, monkeypatch):
+    local_qdrant.set_payload("memory", payload={"text": "api_key_rotation"}, points=[1])
+    retriever = BM25Retriever.from_qdrant(local_qdrant, "memory")
+    recaller = Recaller(retrievers=[retriever], mca_prefilter=True)
+    assert [hit.id for hit in recaller.recall("api_key_rotation")] == [1]
+
+    local_qdrant.delete("memory", points_selector=[1])
+
+    def fail(**kwargs):
+        raise OSError("store unavailable")
+
+    monkeypatch.setattr(local_qdrant, "retrieve", fail)
+    trace = RecallTrace()
+
+    assert recaller.recall("api_key_rotation", trace=trace) == []
+    assert "retriever:mca:failed" in trace.degraded
+    [mca] = [arm for arm in trace.retrievers if arm.name == "mca"]
+    assert mca.error == "OSError: store unavailable"
+    assert mca.ranked == []

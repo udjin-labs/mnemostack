@@ -679,6 +679,12 @@ bm25 = BM25Retriever.from_qdrant(
 hits = bm25.search("api_key_rotation", limit=5)
 ```
 
+Search validates candidates against live Qdrant, so the next search excludes
+documents that were deleted, retracted, moved to another tenant, edited, or
+no longer match a filter or the build scope. Call `bm25.refresh()` to pick up
+new documents, new text, and documents that newly match. For a live collection
+with a scored Qdrant text index, set `text_search: native_bm25`.
+
 You can also call `bm25_docs_from_qdrant(...)` directly if you want to combine Qdrant payload chunks with local `BM25Doc`s before constructing `BM25Retriever`.
 
 For morphologically rich languages or domain-specific normalization, pass a
