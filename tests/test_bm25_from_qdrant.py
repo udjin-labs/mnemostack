@@ -2,12 +2,14 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from datetime import datetime, timezone
 from threading import Event
+from time import monotonic, sleep
 from types import SimpleNamespace
 
 import pytest
 from qdrant_client import QdrantClient, models
 
-from mnemostack.recall import BM25Retriever, Recaller, RecallResult, bm25_docs_from_qdrant
+from mnemostack.recall import BM25Doc, BM25Retriever, Recaller, RecallResult, bm25_docs_from_qdrant
+from mnemostack.recall.deadline import Deadline
 from mnemostack.recall.trace import RecallTrace
 
 
@@ -571,6 +573,17 @@ def test_bm25_from_qdrant_refills_past_thirty_deleted_hits(local_qdrant):
     assert [hit.id for hit in retriever.search("identifier", limit=1)] == [40]
 
 
+def test_mca_returns_caller_docs_after_deadline_expires():
+    recaller = Recaller(
+        retrievers=[BM25Retriever(docs=[BM25Doc(1, "api_key_rotation runbook")])],
+        mca_prefilter=True,
+    )
+    trace = RecallTrace(deadline=Deadline(0.001))
+    sleep(0.005)
+
+    assert [hit.id for hit in recaller._mca_hits("api_key_rotation", 10, None, trace=trace)] == [1]
+
+
 def test_mca_validates_qdrant_hits_after_retraction_and_deletion(local_qdrant):
     local_qdrant.set_payload("memory", payload={"text": "api_key_rotation"}, points=[1, 2])
     retriever = BM25Retriever.from_qdrant(local_qdrant, "memory", id_prefix="archive")
@@ -610,3 +623,43 @@ def test_mca_drops_qdrant_hits_when_validation_fails(local_qdrant, monkeypatch):
     [mca] = [arm for arm in trace.retrievers if arm.name == "mca"]
     assert mca.error == "OSError: store unavailable"
     assert mca.ranked == []
+
+
+def test_mca_qdrant_validation_respects_recall_deadline(local_qdrant, monkeypatch):
+    class FastDenseRetriever:
+        name = "vector"
+
+        def search(self, query, limit=20, filters=None):
+            return [RecallResult(id=3, text="dense hit", score=0.9, payload={}, sources=["vector"])]
+
+    local_qdrant.set_payload("memory", payload={"text": "api_key_rotation"}, points=[1])
+    retriever = BM25Retriever.from_qdrant(local_qdrant, "memory")
+    release_retrieve = Event()
+    validation_started = Event()
+    validate = retriever.validate_ranked_hits
+
+    def record_validation(hits, **kwargs):
+        if any("mca" in hit.sources for hit in hits):
+            validation_started.set()
+        return validate(hits, **kwargs)
+
+    def blocked_retrieve(**kwargs):
+        assert release_retrieve.wait(timeout=2), "retrieve was not released"
+        return []
+
+    monkeypatch.setattr(retriever, "validate_ranked_hits", record_validation)
+    monkeypatch.setattr(local_qdrant, "retrieve", blocked_retrieve)
+    recaller = Recaller(
+        retrievers=[retriever, FastDenseRetriever()], mca_prefilter=True, overall_deadline=0.5
+    )
+    trace = RecallTrace()
+
+    start = monotonic()
+    try:
+        results = recaller.recall("api_key_rotation", trace=trace)
+        assert monotonic() - start < 2
+        assert validation_started.is_set()
+        assert [(hit.id, hit.sources) for hit in results] == [(3, ["vector"])]
+        assert "recall:deadline" in trace.degraded
+    finally:
+        release_retrieve.set()
