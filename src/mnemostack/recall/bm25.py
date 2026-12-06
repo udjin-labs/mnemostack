@@ -134,7 +134,7 @@ class BM25:
             candidates = [self.docs[index] for index in sorted(matching)]
         else:
             candidates = [
-                d for index, d in enumerate(self.docs) if predicate(d) and index in matching
+                self.docs[index] for index in sorted(matching) if predicate(self.docs[index])
             ]
         scored = [(d, self._score(q_tokens, d)) for d in candidates]
         scored = [x for x in scored if x[1] > 0]
