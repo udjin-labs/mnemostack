@@ -4,11 +4,19 @@ from datetime import datetime, timezone
 from threading import Event
 from time import monotonic, sleep
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 from qdrant_client import QdrantClient, models
 
-from mnemostack.recall import BM25Doc, BM25Retriever, Recaller, RecallResult, bm25_docs_from_qdrant
+from mnemostack.recall import (
+    BM25,
+    BM25Doc,
+    BM25Retriever,
+    Recaller,
+    RecallResult,
+    bm25_docs_from_qdrant,
+)
 from mnemostack.recall.deadline import Deadline
 from mnemostack.recall.trace import RecallTrace
 
@@ -571,6 +579,55 @@ def test_bm25_from_qdrant_refills_past_thirty_deleted_hits(local_qdrant):
     local_qdrant.delete("memory", points_selector=list(range(10, 40)))
 
     assert [hit.id for hit in retriever.search("identifier", limit=1)] == [40]
+
+
+def test_bm25_from_qdrant_ranks_once_per_search_during_refill(local_qdrant, monkeypatch):
+    local_qdrant.upsert(
+        "memory",
+        [
+            models.PointStruct(
+                id=pid,
+                vector={},
+                payload={"text": "identifier" if pid < 160 else "identifier with extra words"},
+            )
+            for pid in range(10, 210)
+        ],
+    )
+    retriever = BM25Retriever.from_qdrant(local_qdrant, "memory")
+    local_qdrant.delete("memory", points_selector=list(range(10, 160)))
+    search = Mock(wraps=retriever.bm25.search)
+    monkeypatch.setattr(retriever.bm25, "search", search)
+
+    for limit in (5, 60):
+        search.reset_mock()
+        results = retriever.search("identifier", limit=limit)
+
+        search.assert_called_once_with("identifier", limit=len(retriever.bm25.docs), predicate=None)
+        assert [hit.id for hit in results] == list(range(160, min(160 + limit, 210)))
+
+
+def test_bm25_predicate_only_visits_matching_docs_in_corpus_order():
+    index = BM25([
+        BM25Doc(1, "unrelated"),
+        BM25Doc(2, "identifier extra"),
+        BM25Doc(3, "identifier"),
+        BM25Doc(4, "different"),
+        BM25Doc(5, "identifier extra"),
+        BM25Doc(6, "identifier extra"),
+    ])
+    seen = []
+
+    def predicate(doc):
+        seen.append(doc.id)
+        return doc.id != 3
+
+    ranked = index.search("identifier", limit=len(index.docs))
+    expected = [(doc, score) for doc, score in ranked if predicate(doc)][:2]
+    seen.clear()
+
+    assert index.search("identifier", limit=2, predicate=predicate) == expected
+    assert [doc.id for doc, _ in expected] == [2, 5]
+    assert seen == [2, 3, 5, 6]
 
 
 def test_mca_returns_caller_docs_after_deadline_expires():

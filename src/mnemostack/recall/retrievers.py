@@ -972,11 +972,11 @@ class BM25Retriever(Retriever):
             )
 
         predicate = indexed_matches if filters or tenant is not None else None
+        candidates = index.search(query, limit=len(index.docs), predicate=predicate)
         hits: list[RecallResult] = []
         start = 0
-        stop = min(limit * 2, len(index.docs))
+        stop = min(limit * 2, len(candidates))
         while start < stop:
-            candidates = index.search(query, limit=stop, predicate=predicate)
             batch = [
                 RecallResult(doc.id, doc.text, score, doc.payload or {}, [self.name])
                 for doc, score in candidates[start:stop]
@@ -990,9 +990,9 @@ class BM25Retriever(Retriever):
                     native_ids=native_ids,
                 )
             )
-            if len(hits) >= limit or len(candidates) < stop:
+            if len(hits) >= limit:
                 break
-            start, stop = stop, min(stop * 2, len(index.docs))
+            start, stop = stop, min(stop * 2, len(candidates))
         return hits[:limit]
 
     def validate_ranked_hits(

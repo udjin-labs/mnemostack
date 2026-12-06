@@ -13,6 +13,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   A `BM25Retriever.from_qdrant` search now reads Qdrant and raises when it is
   unreachable instead of serving the cached copy; a `Recaller` reports that
   arm as failed and returns the other arms.
+  Each search ranks matching documents once before validating successive batches.
 
 ## [3.7.0] - 2026-12-02
 
