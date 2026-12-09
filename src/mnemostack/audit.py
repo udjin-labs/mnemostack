@@ -194,6 +194,8 @@ KNOWN_ACTIONS = frozenset(
         "collection.text_index",
         "collection.payload_index",
         "collection.sparse_backfill",
+        "collection.reembed",
+        "collection.alias",
         "job.start",
         "job.cancel",
         "job.finish",

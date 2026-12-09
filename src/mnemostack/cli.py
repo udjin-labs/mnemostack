@@ -17,10 +17,13 @@ import importlib
 import json
 import os
 import sys
+from contextlib import ExitStack, closing
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from . import __version__
+from qdrant_client import QdrantClient
+
+from . import __version__, reembed
 from .config import (
     DEFAULT_CONFIG_PATHS,
     DEFAULT_DECISIONS_MODEL,
@@ -3982,6 +3985,97 @@ def cmd_feedback(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_reembed(args: argparse.Namespace) -> int:
+    action = args.reembed_action
+    details = {"source": args.source}
+    if action != "estimate":
+        details.update(target=args.target, provider=args.provider)
+    result: Any
+    try:
+        with ExitStack() as stack:
+            text_key = _payload_schema()[0]
+            source = VectorStore(args.source, dimension=1, host=args.qdrant, text_key=text_key)
+            stack.callback(source.client.close)
+            if action == "estimate":
+                result = reembed.estimate(
+                    source, text_key, args.price_per_mtok, args.tokens_per_minute,
+                )
+            else:
+                target = VectorStore(args.target, dimension=1, host=args.qdrant, text_key=text_key)
+                stack.callback(target.client.close)
+                provider = get_provider(args.provider, **_provider_kwargs_from_args(args))
+                if action == "run":
+                    done = reembed.run(
+                        source, target, provider, text_key=text_key, batch_size=args.batch_size,
+                        progress=lambda done, total: print(f"{done}/{total}", file=sys.stderr),
+                    )
+                    result = {"processed": done}
+                else:
+                    source_provider = get_provider(args.source_provider, **args.source_provider_kw)
+                    result = reembed.compare(
+                        args.questions, (source, source_provider), (target, provider),
+                    )
+    except KeyboardInterrupt:
+        if action == "run":
+            _audit("collection.reembed", outcome="aborted", **details)
+            print("Re-embed interrupted. Run the same command to resume.", file=sys.stderr)
+            return 130
+        raise
+    except Exception as e:  # noqa: BLE001 — CLI operation failed
+        if action == "run":
+            _audit("collection.reembed", outcome="error", error=type(e).__name__, **details)
+        print(f"error: {e}", file=sys.stderr)
+        return 1
+    if action == "run":
+        _audit("collection.reembed", **details)
+    print(json.dumps(result, ensure_ascii=False, indent=2))
+    return 0
+
+
+def cmd_alias(args: argparse.Namespace) -> int:
+    setting = args.alias_action == "set"
+    details = {"alias": args.alias, "collection": args.collection} if setting else {}
+    try:
+        with closing(QdrantClient(url=args.qdrant)) as client:
+            if setting:
+                reembed.switch_alias(client, args.alias, args.collection)
+                result = {args.alias.strip(): args.collection.strip()}
+            else:
+                result = reembed.aliases(client)
+    except Exception as e:  # noqa: BLE001 — CLI operation failed
+        if setting:
+            _audit("collection.alias", outcome="error", error=type(e).__name__, **details)
+        print(f"error: {e}", file=sys.stderr)
+        return 1
+    if setting:
+        _audit("collection.alias", **details)
+    print(json.dumps(result, ensure_ascii=False, indent=2))
+    return 0
+
+
+def _add_embedding_flags(
+    parser: argparse.ArgumentParser, cfg: Config, *, target: bool = False,
+) -> None:
+    parser.add_argument(
+        "--provider",
+        default=None if target else cfg.embedding.provider,
+        required=target,
+        choices=list_providers(),
+        help="Embedding provider" if target else
+        f"Embedding provider (default: {cfg.embedding.provider})",
+    )
+    parser.add_argument(
+        "--embedding-model",
+        default=None if target else cfg.embedding.model,
+        help="Embedding model override",
+    )
+    parser.add_argument(
+        "--ollama-host",
+        default=cfg.embedding.ollama_host,
+        help="Ollama endpoint for the embedding provider",
+    )
+
+
 def build_parser(config_light: bool = False) -> argparse.ArgumentParser:
     # `config_light` skips loading the stack config (used only to seed arg
     # defaults) so a command that needs no embedding/vector/recall config —
@@ -4011,26 +4105,7 @@ def build_parser(config_light: bool = False) -> argparse.ArgumentParser:
         "--secret-policy", choices=("off", "block"), default=cfg.ingest.secret_policy,
         help="Ingest secret-format policy (default: config/env, otherwise off)",
     )
-    common.add_argument(
-        "--provider",
-        default=cfg.embedding.provider,
-        choices=list_providers(),
-        help=f"Embedding provider (default: {cfg.embedding.provider})",
-    )
-    common.add_argument(
-        "--embedding-model",
-        default=cfg.embedding.model,
-        help="Embedding model override (default: provider default or config value)",
-    )
-    common.add_argument(
-        "--ollama-host",
-        default=cfg.embedding.ollama_host,
-        help=(
-            "Ollama endpoint for the embedding provider, e.g. "
-            "http://192.0.2.10:11434 (default: config/env, then the native "
-            "OLLAMA_HOST variable, then localhost)"
-        ),
-    )
+    _add_embedding_flags(common, cfg)
     common.add_argument(
         "--embedding-batch-size",
         type=_positive_int,
@@ -4055,6 +4130,39 @@ def build_parser(config_light: bool = False) -> argparse.ArgumentParser:
         "--collection", default=cfg.vector.collection, help="Qdrant collection name"
     )
     common.add_argument("--qdrant", default=cfg.vector.host, help="Qdrant URL")
+
+    p_reembed = sub.add_parser("reembed", help="Copy data into a new embedding space")
+    reembed_sub = p_reembed.add_subparsers(dest="reembed_action", required=True)
+    for action in ("estimate", "run", "compare"):
+        command = reembed_sub.add_parser(action)
+        command.add_argument("--source", default=cfg.vector.collection)
+        command.add_argument("--qdrant", default=cfg.vector.host)
+        command.set_defaults(func=cmd_reembed)
+        if action == "estimate":
+            command.add_argument("--price-per-mtok", type=float)
+            command.add_argument("--tokens-per-minute", type=float)
+        else:
+            command.add_argument("--target", required=True)
+            _add_embedding_flags(command, cfg, target=True)
+            command.set_defaults(embedding_timeout=cfg.embedding.timeout)
+            if action == "run":
+                command.add_argument("--batch-size", type=_positive_int, default=cfg.embedding.batch_size)
+            else:
+                command.add_argument("questions", nargs="+")
+                command.set_defaults(
+                    source_provider=cfg.embedding.provider,
+                    source_provider_kw=cfg.embedding_provider_kwargs(),
+                )
+
+    p_alias = sub.add_parser("alias", help="Manage Qdrant collection aliases")
+    alias_sub = p_alias.add_subparsers(dest="alias_action", required=True)
+    for action in ("show", "set"):
+        command = alias_sub.add_parser(action)
+        command.add_argument("--qdrant", default=cfg.vector.host)
+        if action == "set":
+            command.add_argument("alias")
+            command.add_argument("collection")
+        command.set_defaults(func=cmd_alias)
 
     p_health = sub.add_parser("health", parents=[common], help="Check stack health")
     p_health.set_defaults(func=cmd_health)

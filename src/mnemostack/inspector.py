@@ -36,6 +36,7 @@ import math
 import os
 import threading
 from collections.abc import Callable
+from contextlib import closing
 from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Annotated, Any, cast
@@ -59,7 +60,7 @@ from qdrant_client.models import Filter, IsEmptyCondition, PayloadField
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from mnemostack.auth import FileKeyStore
 
-from mnemostack import __version__
+from mnemostack import __version__, reembed
 from mnemostack.config import provider_kwargs, quantization_kwargs
 from mnemostack.embeddings import get_provider
 from mnemostack.embeddings.roles import (
@@ -191,6 +192,18 @@ class _JobCreate(BaseModel):
     options: dict[str, Any] = Field(default_factory=dict)
 
 
+class _ReembedCompare(BaseModel):
+    questions: list[Annotated[str, Field(min_length=1)]] = Field(min_length=1, max_length=20)
+    target: str = Field(min_length=1)
+    provider: str = Field(min_length=1)
+    model: str | None = Field(None, min_length=1)
+
+
+class _AliasSet(BaseModel):
+    alias: str = Field(min_length=1)
+    collection: str = Field(min_length=1)
+
+
 class _ConsoleQuery(BaseModel):
     query: str = Field(..., min_length=1)
     tenant: str | None = Field(None, min_length=1)
@@ -230,7 +243,10 @@ def build_inspector_app(config: ServerConfig | None = None) -> FastAPI:
         key_store = make_key_store(cfg.keys_file)
         quota_store = FileQuotaStore(cfg.quotas_file)
     jobs = (
-        JobRunner(default_jobs_path(), collection=cfg.collection, qdrant=cfg.qdrant_url)
+        JobRunner(
+            default_jobs_path(), collection=cfg.collection, qdrant=cfg.qdrant_url,
+            text_key=cfg.text_key, embedding_timeout=cfg.embedding_timeout,
+        )
         if cfg.auth_enabled else None
     )
     keys_manageable = all(
@@ -246,6 +262,7 @@ def build_inspector_app(config: ServerConfig | None = None) -> FastAPI:
         collection=cfg.collection,
         dimension=1,
         host=cfg.qdrant_url,
+        text_key=cfg.text_key,
         **quantization_kwargs(cfg.quantization_rescore, cfg.quantization_oversampling, cfg.hnsw_ef),
     )
     # A separate short-timeout client for reachability probes, so a slow or
@@ -998,6 +1015,59 @@ def build_inspector_app(config: ServerConfig | None = None) -> FastAPI:
             body, _p, new_tenant=True, before_save=apply_quota if fields else None,
         )
         return {**key, "quota": quota}
+
+    @app.get("/api/console/reembed/estimate")
+    def reembed_estimate(
+        price_per_mtok: Annotated[float | None, Query(ge=0, allow_inf_nan=False)] = None,
+        tokens_per_minute: Annotated[float | None, Query(gt=0, allow_inf_nan=False)] = None,
+        _p=_admin,
+    ) -> dict[str, Any]:
+        return reembed.estimate(store, cfg.text_key, price_per_mtok, tokens_per_minute)
+
+    @app.post("/api/console/reembed/compare")
+    def reembed_compare(body: _ReembedCompare, _p=_admin) -> dict[str, Any]:
+        if not body.target.strip():
+            raise HTTPException(status_code=400, detail="target must be non-empty")
+        try:
+            target_provider = get_provider(body.provider, **provider_kwargs(
+                body.provider, model=body.model, ollama_host=cfg.ollama_host,
+                timeout=cfg.embedding_timeout,
+            ))
+            target = VectorStore(
+                collection=body.target.strip(), dimension=1,
+                host=cfg.qdrant_url, text_key=cfg.text_key,
+            )
+            with closing(target.client):
+                results = reembed.compare(
+                    body.questions, (store, _get_provider()), (target, target_provider),
+                )
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e)) from e
+        return {"results": results}
+
+    @app.get("/api/console/aliases")
+    def list_aliases(_p=_admin) -> dict[str, Any]:
+        return {"aliases": reembed.aliases(store.client)}
+
+    @app.post("/api/console/aliases")
+    def set_alias(body: _AliasSet, _p=_admin) -> dict[str, Any]:
+        alias, collection = body.alias.strip(), body.collection.strip()
+        try:
+            reembed.switch_alias(store.client, alias, collection)
+        except ValueError as e:
+            _audit_evt(
+                "collection.alias", principal=_p, outcome="error",
+                alias=alias, collection=collection, error=type(e).__name__,
+            )
+            raise HTTPException(status_code=400, detail=str(e)) from e
+        except Exception as e:  # noqa: BLE001 — audit backend failures
+            _audit_evt(
+                "collection.alias", principal=_p, outcome="error",
+                alias=alias, collection=collection, error=type(e).__name__,
+            )
+            raise HTTPException(status_code=502, detail="Qdrant alias update failed") from e
+        _audit_evt("collection.alias", principal=_p, alias=alias, collection=collection)
+        return {"alias": alias, "collection": collection}
 
     @app.get("/api/console/jobs")
     def list_jobs(_p=_admin) -> dict[str, Any]:

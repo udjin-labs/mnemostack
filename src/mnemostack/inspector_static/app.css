@@ -79,3 +79,9 @@
  .prog{width:7rem;height:6px;border-radius:3px;background:#8882;overflow:hidden}
  .prog .fill{height:6px;background:#2f4fc4}
  td.st-failed{color:#c44} td.st-succeeded{color:#2a8} td.st-running{font-weight:600}
+ /* console: re-embed */
+ #re-card textarea{width:100%;min-width:0;font:inherit;padding:.35rem .5rem;border:1px solid #8886;border-radius:6px;background:transparent;color:inherit}
+ .cmp{display:grid;grid-template-columns:1fr 1fr;gap:.6rem;margin:.5rem 0}
+ .cmp h3{font-size:.85rem;margin:.2rem 0}
+ .cmp ol{margin:0;padding-left:1.2rem;font-size:.82rem}
+ .cmp .q{grid-column:1/-1;font-weight:600;margin-top:.4rem}

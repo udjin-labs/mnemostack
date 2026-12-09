@@ -8,19 +8,21 @@ import sqlite3
 import threading
 import uuid
 from collections.abc import Iterator
-from contextlib import closing, contextmanager
+from contextlib import ExitStack, closing, contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 from qdrant_client import QdrantClient
 
-from mnemostack import cli
+from mnemostack import cli, reembed
 from mnemostack.audit import audit_log_from_env
+from mnemostack.config import provider_kwargs
+from mnemostack.embeddings import get_provider, list_providers
 from mnemostack.vector import VectorStore
 
 log = logging.getLogger(__name__)
-_KINDS = frozenset({"text_index", "payload_index", "sparse_backfill", "snapshot"})
+_KINDS = frozenset({"text_index", "payload_index", "sparse_backfill", "snapshot", "reembed"})
 
 
 class JobConflictError(RuntimeError):
@@ -43,7 +45,9 @@ def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
-def _audit(action: str, job: sqlite3.Row, *, actor: str | None = None) -> None:
+def _audit(
+    action: str, job: sqlite3.Row, *, actor: str | None = None, **details: Any,
+) -> None:
     status = job["status"]
     audit_log_from_env().record(
         action,
@@ -55,15 +59,21 @@ def _audit(action: str, job: sqlite3.Row, *, actor: str | None = None) -> None:
             "kind": job["kind"],
             "collection": job["collection"],
             "status": status,
+            **details,
         },
     )
 
 
 class JobRunner:
-    def __init__(self, path: str | Path, *, collection: str, qdrant: str):
+    def __init__(
+        self, path: str | Path, *, collection: str, qdrant: str,
+        text_key: str = "text", embedding_timeout: int | None = None,
+    ):
         self.path = Path(path)
         self.collection = collection
         self.qdrant = qdrant
+        self.text_key = text_key
+        self.embedding_timeout = embedding_timeout
         self._lock = threading.Lock()
         self._active: dict[str, threading.Event] = {}
         self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -107,12 +117,27 @@ class JobRunner:
         if kind not in _KINDS:
             raise ValueError(f"unknown job kind: {kind}")
         allowed = {"collection", "field", "schema"} if kind == "payload_index" else {"collection"}
+        if kind == "reembed":
+            allowed = {"target", "provider", "model", "host"}
         if unknown := options.keys() - allowed:
             raise ValueError(f"unknown job options: {', '.join(sorted(unknown))}")
-        collection = options.get("collection", self.collection)
+        collection = (
+            options.get("target") if kind == "reembed" else
+            options.get("collection", self.collection)
+        )
         if not isinstance(collection, str) or not collection.strip():
             raise ValueError("collection must be a non-empty string")
         collection = collection.strip()
+        if kind == "reembed":
+            if collection == self.collection:
+                raise ValueError("source and target must be different collections")
+            provider = options.get("provider")
+            if not isinstance(provider, str) or provider.lower() not in list_providers():
+                raise ValueError("reembed requires a registered embedding provider")
+            for key in ("model", "host"):
+                value = options.get(key)
+                if value is not None and (not isinstance(value, str) or not value.strip()):
+                    raise ValueError(f"{key} must be a non-empty string")
         if kind == "payload_index":
             field = options.get("field")
             schema = options.get("schema")
@@ -155,7 +180,7 @@ class JobRunner:
                 cancel = self._active.get(job_id)
                 if cancel is None:
                     raise JobConflictError("job is no longer active")
-                if job["kind"] != "sparse_backfill":
+                if job["kind"] not in {"sparse_backfill", "reembed"}:
                     raise JobConflictError(f"{job['kind']} cannot be interrupted")
                 if not cancel.is_set():
                     job = db.execute("""
@@ -196,6 +221,9 @@ class JobRunner:
                 checkpoint()
                 updated = store.backfill_sparse_text(on_batch=lambda _: checkpoint())
                 message = f"Updated {updated} points"
+            elif kind == "reembed":
+                processed = self._reembed(job_id, collection, options, cancel)
+                message = f"Processed {processed} points"
             else:
                 client = QdrantClient(url=self.qdrant)
                 try:
@@ -216,19 +244,52 @@ class JobRunner:
             if status == "cancelled":
                 message = "Cancelled"
             try:
-                self._finish(job_id, status, message, error)
+                self._finish(
+                    job_id, status, message, error,
+                    reembed_details={"source": self.collection, "provider": options["provider"]}
+                    if kind == "reembed" else None,
+                )
             except sqlite3.Error:
                 log.exception("could not persist completion of job %s", job_id)
             finally:
                 del self._active[job_id]
 
+    def _reembed(
+        self, job_id: str, collection: str, options: dict[str, Any], cancel: threading.Event,
+    ) -> int:
+        def progress(done: int, total: int) -> None:
+            with self._db() as db:
+                db.execute(
+                    "UPDATE jobs SET progress = ? WHERE id = ?",
+                    (min(done / total, 1.0) if total else 0.0, job_id),
+                )
+
+        name = options["provider"]
+        provider = get_provider(name, **provider_kwargs(
+            name, model=options.get("model"), ollama_host=options.get("host"),
+            timeout=self.embedding_timeout,
+        ))
+        with ExitStack() as stack:
+            source = VectorStore(self.collection, dimension=1, host=self.qdrant)
+            stack.callback(source.client.close)
+            target = VectorStore(collection, dimension=1, host=self.qdrant)
+            stack.callback(target.client.close)
+            return reembed.run(
+                source, target, provider, text_key=self.text_key, batch_size=64,
+                progress=progress, cancel=cancel,
+            )
+
     def _finish(
         self, job_id: str, status: str, message: str | None, error: str | None,
+        *, reembed_details: dict[str, Any] | None = None,
     ) -> None:
         with self._db() as db:
             job = db.execute("""
-                UPDATE jobs SET status = ?, progress = ?, message = ?, finished_at = ?, error = ?
+                UPDATE jobs SET status = ?, progress = COALESCE(?, progress),
+                    message = ?, finished_at = ?, error = ?
                 WHERE id = ? RETURNING *
             """, (status, 1.0 if status == "succeeded" else None, message, _now(), error, job_id)
             ).fetchone()
         _audit("job.finish", job)
+        if reembed_details is not None:
+            _audit("collection.reembed", job, **reembed_details)

@@ -7,6 +7,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ## [Unreleased]
 
 ### Added
+- CLI and admin inspector support for estimating, resuming, and comparing collection
+  re-embeddings, with audited Qdrant alias changes for cutover and rollback.
 - Admin inspector APIs for tenant provisioning and persistent collection maintenance jobs,
   plus last-used timestamps for file-backed service keys.
 - Opt-in SQLite hourly statistics for HTTP and MCP, with an admin inspector overview API.

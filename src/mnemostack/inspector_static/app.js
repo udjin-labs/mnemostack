@@ -23,7 +23,7 @@ function showTab(name){
   $$("nav.tabs button").forEach(x=>x.classList.toggle("active",x.dataset.tab===name));
   for(const t of ["overview","browse","search","memory","keys","quotas","jobs","audit"])$("#tab-"+t).hidden=(t!==name);
   if(name==="overview")loadConsoleOverview();
-  if(name==="jobs")loadJobs();
+  if(name==="jobs"){loadJobs();loadAliases();}
 }
 
 // ---- browse ----
@@ -212,7 +212,7 @@ $("#nt-form").addEventListener("submit",async e=>{
 
 // ---- maintenance jobs ----
 let JOBS_TIMER=null;
-const JOB_NAMES={text_index:"Full-text index",payload_index:"Payload index",sparse_backfill:"Sparse vector backfill",snapshot:"Snapshot"};
+const JOB_NAMES={reembed:"Re-embed",text_index:"Full-text index",payload_index:"Payload index",sparse_backfill:"Sparse vector backfill",snapshot:"Snapshot"};
 const short=ts=>ts?String(ts).replace("T"," ").slice(0,19):"";
 async function loadJobs(){
   clearTimeout(JOBS_TIMER);
@@ -243,6 +243,59 @@ $("#j-form").addEventListener("submit",async e=>{
   try{await j("/api/console/jobs",{method:"POST",body:JSON.stringify({kind,options})});}
   catch(err){$("#j-err").textContent=err.message;}
   loadJobs();
+});
+
+// ---- re-embed ----
+async function loadAliases(){
+  try{const d=await j("/api/console/aliases");const a=Object.entries(d.aliases||{});
+    $("#re-aliases").textContent=a.length?a.map(([k,v])=>k+" → "+v).join(", "):"none";}
+  catch(e){$("#re-aliases").textContent=e.message;}
+}
+$("#re-est").addEventListener("click",async()=>{
+  $("#re-err").textContent="";$("#re-estout").textContent="counting…";
+  const q=new URLSearchParams();
+  for(const [id,key] of [["#re-price","price_per_mtok"],["#re-tpm","tokens_per_minute"]]){const v=$(id).value.trim();if(v)q.set(key,v);}
+  try{const d=await j("/api/console/reembed/estimate?"+q);
+    const parts=[fmtN(d.total_points)+" points",fmtN(d.characters)+" characters","≈ "+fmtN(d.tokens)+" tokens"];
+    if(d.cost!=null)parts.push("≈ $"+d.cost.toFixed(2));
+    if(d.minutes!=null)parts.push("≈ "+(d.minutes<90?Math.ceil(d.minutes)+" min":(d.minutes/60).toFixed(1)+" h"));
+    $("#re-estout").textContent=parts.join(" · ")+" (estimate)";}
+  catch(e){$("#re-estout").textContent="";$("#re-err").textContent=e.message;}
+});
+function reTarget(){const t=$("#re-target").value.trim();if(!t)throw new Error("enter a target collection");return t;}
+$("#re-cmp").addEventListener("click",async()=>{
+  $("#re-err").textContent="";const out=$("#re-cmpout");out.textContent="";
+  let target;try{target=reTarget();}catch(e){$("#re-err").textContent=e.message;return;}
+  const questions=$("#re-qs").value.split("\n").map(x=>x.trim()).filter(Boolean).slice(0,20);
+  if(!questions.length){$("#re-err").textContent="enter at least one question";return;}
+  const body={questions,target,provider:$("#re-provider").value};if($("#re-model").value.trim())body.model=$("#re-model").value.trim();
+  out.textContent="searching both collections…";
+  try{const d=await j("/api/console/reembed/compare",{method:"POST",body:JSON.stringify(body)});out.textContent="";
+    const grid=el("div","cmp");
+    for(const r of d.results){grid.appendChild(el("div","q",r.question));
+      for(const [label,hits] of [["current",r.source],["new",r.target]]){const col=el("div");col.appendChild(el("h3","",label));
+        const ol=el("ol");for(const h of hits)ol.appendChild(el("li","",String(h.text||"").slice(0,160)));col.appendChild(ol);grid.appendChild(col);}}
+    out.appendChild(grid);}
+  catch(e){out.textContent="";$("#re-err").textContent=e.message;}
+});
+$("#re-start").addEventListener("click",async()=>{
+  $("#re-err").textContent="";
+  let target;try{target=reTarget();}catch(e){$("#re-err").textContent=e.message;return;}
+  const options={target,provider:$("#re-provider").value};
+  if($("#re-model").value.trim())options.model=$("#re-model").value.trim();
+  if($("#re-host").value.trim())options.host=$("#re-host").value.trim();
+  if(!confirm("Embed every stored memory again with "+options.provider+" into "+target+"? This calls the provider for all text and may cost money."))return;
+  try{await j("/api/console/jobs",{method:"POST",body:JSON.stringify({kind:"reembed",options})});}
+  catch(e){$("#re-err").textContent=e.message;}
+  loadJobs();
+});
+$("#re-switch").addEventListener("click",async()=>{
+  $("#re-err").textContent="";
+  const alias=$("#re-alias").value.trim(),collection=$("#re-to").value.trim();
+  if(!alias||!collection){$("#re-err").textContent="enter an alias and a collection";return;}
+  if(!confirm("Point alias "+alias+" at "+collection+"? Services reading through this alias switch immediately."))return;
+  try{await j("/api/console/aliases",{method:"POST",body:JSON.stringify({alias,collection})});await loadAliases();}
+  catch(e){$("#re-err").textContent=e.message;}
 });
 
 // ---- console helpers ----

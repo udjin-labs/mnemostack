@@ -991,27 +991,60 @@ image: qdrant/qdrant:v1.20.0  # match your qdrant-client: same major, minor with
 
 Read Qdrant release notes before upgrading. Test snapshots and collection compatibility on staging.
 
-### Re-indexing when changing embedding model
+### Changing the embedding provider
 
-Changing the embedding model changes vector dimensions and vector geometry. Existing vectors are not compatible with queries embedded by a different model.
+Re-embedding copies the stored text into a new Qdrant collection using the new
+provider. The copy preserves point IDs, tenant ownership, validity metadata,
+and indexes. Use a fresh physical collection name for each embedding space.
+Run the same command with the same provider and model to resume an interrupted
+copy. Existing target IDs are skipped. Keep the source stable during the copy
+so that writes, edits, and deletions are reflected at cutover.
 
-Safe migration pattern:
-
-1. Pick a new collection name, for example `production-memory-v2`.
-2. Index the same source corpus with the new model.
-3. Run side-by-side recall quality checks.
-4. Switch Mnemostack to the new collection.
-5. Keep the old collection until rollback is no longer needed.
-
-Example:
+Estimate the work without calling an embedding provider, then copy and compare.
+The estimate uses four stored characters per token. Price is in your currency
+per million tokens and time is based on the supplied tokens per minute. For
+compare, keep the CLI's configured provider and model set to those of the
+source. The explicit provider flags select the target embedding configuration.
 
 ```bash
-mnemostack index ./corpus \
-  --provider gemini \
-  --embedding-model gemini-embedding-001 \
-  --collection production-memory-v2 \
-  --qdrant http://localhost:6333
+mnemostack reembed estimate --source production-memory \
+  --price-per-mtok 0.10 --tokens-per-minute 100000
+mnemostack reembed run --source production-memory --target production-memory-v2 \
+  --provider ollama --embedding-model nomic-embed-text --batch-size 64
+mnemostack reembed compare --source production-memory --target production-memory-v2 \
+  --provider ollama --embedding-model nomic-embed-text \
+  "What have we decided about backups?" "Who owns the release process?"
 ```
+
+For a deployment currently configured with a physical collection name, create
+a distinct alias pointing to that collection. Set the deployment's collection
+(for example, `MNEMOSTACK_COLLECTION`) to the alias and restart the serving
+processes with their existing embedding settings.
+
+```bash
+mnemostack alias set production-memory-live production-memory
+mnemostack alias show
+```
+
+At cutover, pause serving and ingestion while you point the alias to the
+new collection and update the deployment to use the target provider, model,
+and endpoint. Restart the serving processes with those settings before
+resuming traffic. The alias update is atomic in Qdrant.
+
+```bash
+mnemostack alias set production-memory-live production-memory-v2
+```
+
+For rollback, pause traffic, switch the alias back to `production-memory`,
+and restart with the original embedding settings. Both physical collections
+are kept. Writes made after cutover stay in the collection that received them
+and need reconciliation if you roll back.
+
+The admin inspector APIs under `inspect --auth` can estimate, compare up to
+20 questions, and list or set aliases. Submit a `reembed` job with `target`,
+`provider`, and optional `model` and `host` options. It uses the inspector's
+configured collection as its source and supports progress and cancellation
+between batches.
 
 ### Rollback
 

@@ -182,6 +182,36 @@
   </div>
   <div class="muted small">One job runs per collection. Index and snapshot jobs cannot be cancelled once started; a sparse backfill stops between batches.</div>
  </form>
+ <section class="panel" id="re-card" aria-label="Change embedding provider">
+  <b>Re-embed into a new collection</b> <span class="muted small">(the live collection keeps serving until you switch the alias)</span>
+  <div class="bar small">
+   <label>price per 1M tokens $ <input type="text" id="re-price" size="6" placeholder="0.02"></label>
+   <label>tokens per minute <input type="text" id="re-tpm" size="9" placeholder="1000000"></label>
+   <button type="button" id="re-est">Estimate</button>
+   <span class="muted" id="re-estout"></span>
+  </div>
+  <div class="bar small">
+   <label>target collection <input type="text" id="re-target" size="18" placeholder="memory_v2"></label>
+   <label>provider <select id="re-provider"><option>openai</option><option>gemini</option><option>ollama</option><option>huggingface</option></select></label>
+   <label>model <input type="text" id="re-model" size="20" placeholder="provider default"></label>
+   <label>host <input type="text" id="re-host" size="20" placeholder="ollama only"></label>
+  </div>
+  <div class="bar small">
+   <label class="grow">compare on questions (one per line, up to 20)<br><textarea id="re-qs" rows="3" class="grow"></textarea></label>
+  </div>
+  <div class="bar">
+   <button type="button" id="re-cmp">Compare search</button>
+   <button type="button" id="re-start" class="primary">Start re-embed</button>
+   <span class="err" id="re-err"></span>
+  </div>
+  <div id="re-cmpout"></div>
+  <div class="bar small">
+   <b>Aliases</b> <span class="mono muted" id="re-aliases"></span>
+   <label>alias <input type="text" id="re-alias" size="12" placeholder="memory_live"></label>
+   <label>points to <input type="text" id="re-to" size="16"></label>
+   <button type="button" id="re-switch" class="warn">Switch alias</button>
+  </div>
+ </section>
  <table><thead><tr><th>job</th><th>collection</th><th>status</th><th>progress</th><th>started</th><th>finished</th><th>by</th><th>details</th><th></th></tr></thead>
  <tbody id="j-rows"></tbody></table>
 </section>

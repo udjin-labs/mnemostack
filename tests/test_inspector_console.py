@@ -168,6 +168,98 @@ def test_console_jobs_routes(console, monkeypatch):
     }
 
 
+def test_reembed_and_alias_routes_require_admin(console):
+    make_client, _, admin, reader = console
+    client = make_client()
+    public = make_client(auth=False)
+    prefix = "/api/console"
+    compare_body = {"questions": ["one"], "target": "next", "provider": "ollama"}
+    for method, route, kwargs in [
+        ("GET", "/reembed/estimate", {}),
+        ("POST", "/reembed/compare", {"json": compare_body}),
+        ("GET", "/aliases", {}),
+        ("POST", "/aliases", {"json": {"alias": "live", "collection": "mt"}}),
+        ("POST", "/jobs", {"json": {"kind": "reembed", "options": {
+            "target": "next", "provider": "ollama",
+        }}}),
+    ]:
+        assert public.request(method, prefix + route, **kwargs).status_code == 403
+        assert client.request(method, prefix + route, headers=reader, **kwargs).status_code == 403
+        assert client.request(method, prefix + route, **kwargs).status_code == 401
+
+    response = client.post(
+        prefix + "/reembed/compare", headers=admin,
+        json={**compare_body, "questions": ["one"] * 21},
+    )
+    assert response.status_code == 422
+    response = client.get(
+        prefix + "/reembed/estimate", headers=admin, params={"tokens_per_minute": 2},
+    )
+    assert response.status_code == 200
+    assert response.json()["points_per_tenant"] == {"alpha": 2, "beta": 1}
+    assert response.json()["minutes"] == 3.25
+
+
+def test_console_alias_set_audits_admin(console):
+    make_client, admin_id, admin, _ = console
+    client = make_client()
+    route = "/api/console/aliases"
+    body = {"alias": "live", "collection": "mt"}
+    response = client.post(route, headers=admin, json=body)
+    assert response.status_code == 200
+    assert response.json() == body
+    assert client.get(route, headers=admin).json() == {"aliases": {"live": "mt"}}
+    events = client.get("/api/audit", headers=admin).json()["events"]
+    event, = [event for event in events if event["action"] == "collection.alias"]
+    assert event["details"] == body
+    assert event["actor"] == f"key:{admin_id}"
+
+
+def test_console_reembed_job_reports_progress_and_cancels(console, monkeypatch):
+    make_client, _, admin, _ = console
+    entered, release, finished = Event(), Event(), Event()
+    monkeypatch.setattr(jobs, "VectorStore", Mock())
+    monkeypatch.setattr(jobs, "get_provider", Mock())
+
+    def run(source, target, provider, *, text_key, batch_size, progress, cancel):
+        progress(1, 3)
+        entered.set()
+        assert release.wait(5)
+        assert cancel.is_set()
+        return 1
+
+    monkeypatch.setattr(jobs.reembed, "run", run)
+    audit = jobs._audit
+
+    def record(action, job, **kwargs):
+        audit(action, job, **kwargs)
+        if action == "collection.reembed":
+            finished.set()
+
+    monkeypatch.setattr(jobs, "_audit", record)
+    client = make_client()
+    route = "/api/console/jobs"
+    response = client.post(route, headers=admin, json={
+        "kind": "reembed", "options": {"target": "next", "provider": "ollama"},
+    })
+    assert response.status_code == 202
+    job_id = response.json()["id"]
+    try:
+        assert entered.wait(5)
+        job, = client.get(route, headers=admin).json()["jobs"]
+        assert (job["status"], job["progress"], job["collection"]) == ("running", 1 / 3, "next")
+        assert client.post(f"{route}/{job_id}/cancel", headers=admin).status_code == 202
+    finally:
+        release.set()
+        assert finished.wait(5)
+    job, = client.get(route, headers=admin).json()["jobs"]
+    assert (job["status"], job["progress"]) == ("cancelled", 1 / 3)
+    events = client.get("/api/audit", headers=admin).json()["events"]
+    event, = [event for event in events if event["action"] == "collection.reembed"]
+    assert event["outcome"] == "aborted"
+    assert event["details"]["source"] == "mt"
+
+
 def test_static_files_and_security_headers(console):
     client = console[0](auth=False)
     page = client.get("/")
