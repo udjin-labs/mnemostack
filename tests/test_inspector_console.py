@@ -17,6 +17,7 @@ import mnemostack.inspector as inspector  # noqa: E402
 import mnemostack.server as server  # noqa: E402
 from mnemostack import cli  # noqa: E402
 from mnemostack.auth import FileKeyStore  # noqa: E402
+from mnemostack.stats import HourlyStats  # noqa: E402
 
 
 @pytest.fixture
@@ -119,6 +120,7 @@ def test_documentation_security_headers(console, path):
 @pytest.mark.parametrize(("method", "path", "kwargs"), [
     ("POST", "recall", {"json": {"query": "one"}}),
     ("POST", "answer", {"json": {"query": "one"}}),
+    ("GET", "overview", {}),
     ("GET", "memory/1", {}),
     ("POST", "memory/1/invalidate", {}),
     ("DELETE", "memory/1", {}),
@@ -134,6 +136,61 @@ def test_console_requires_admin(console, monkeypatch, method, path, kwargs):
     assert client.request(method, endpoint, **kwargs).status_code == 401
     assert client.request(method, endpoint, headers=reader, **kwargs).status_code == 403
     build.assert_not_called()
+
+
+@pytest.mark.parametrize("configured", [False, True])
+def test_console_overview_without_history(console, monkeypatch, tmp_path, configured):
+    make_client, _, admin, _ = console
+    monkeypatch.delenv("MNEMOSTACK_EMBED_PRICE_PER_MTOK", raising=False)
+    path = tmp_path / "never-created.sqlite"
+    client = make_client(stats_file=str(path) if configured else None)
+    response = client.get("/api/console/overview", headers=admin)
+    assert response.status_code == 200
+    assert response.json() == {
+        "history": False,
+        "series": [],
+        "totals": {"searches": 0, "degraded": 0},
+        "p50_latency_ms_estimate": None,
+        "p95_latency_ms_estimate": None,
+        "degraded_tags": [],
+        "embedded_chars": 0,
+    }
+    assert not path.exists()
+
+
+def test_console_overview_history_and_tenant(console, monkeypatch, tmp_path):
+    make_client, _, admin, _ = console
+    path = tmp_path / "stats #1.sqlite"
+    monkeypatch.setenv("MNEMOSTACK_STATS_FILE", str(path))
+    monkeypatch.setenv("MNEMOSTACK_EMBED_PRICE_PER_MTOK", "2")
+    rollup = HourlyStats(path)
+    rollup.record_recall("alpha", 30, ["failed"])
+    rollup.record_recall("beta", 150, [])
+    rollup.record_embedding("alpha", 2_000_000)
+    client = make_client()
+    route = "/api/console/overview"
+
+    response = client.get(route, headers=admin, params={"tenant": "", "hours": 168})
+    assert response.status_code == 200
+    body = response.json()
+    assert body["history"] is True
+    assert len(body["series"]) == 168
+    assert sum(row["searches"] for row in body["series"]) == 2
+    assert body["totals"] == {"searches": 2, "degraded": 1}
+    assert body["p50_latency_ms_estimate"] == 50
+    assert body["p95_latency_ms_estimate"] == 200
+    assert body["degraded_tags"] == [{"tag": "failed", "count": 1}]
+    assert body["embedded_chars"] == 2_000_000
+    assert body["embedding_cost_estimate"] == 1.0
+
+    response = client.get(route, headers=admin, params={"tenant": "beta"})
+    assert response.status_code == 200
+    body = response.json()
+    assert body["totals"] == {"searches": 1, "degraded": 0}
+    assert body["degraded_tags"] == []
+    assert body["embedded_chars"] == 0
+    assert body["embedding_cost_estimate"] == 0.0
+    assert client.get(route, headers=admin, params={"hours": 48}).status_code == 422
 
 
 def test_console_recall_trace_validity_and_no_recording(console, monkeypatch):

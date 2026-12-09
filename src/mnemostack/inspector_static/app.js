@@ -21,7 +21,8 @@ $$("nav.tabs button").forEach(b=>b.addEventListener("click",()=>{
 }));
 function showTab(name){
   $$("nav.tabs button").forEach(x=>x.classList.toggle("active",x.dataset.tab===name));
-  for(const t of ["browse","search","memory","keys","quotas","audit"])$("#tab-"+t).hidden=(t!==name);
+  for(const t of ["overview","browse","search","memory","keys","quotas","audit"])$("#tab-"+t).hidden=(t!==name);
+  if(name==="overview")loadConsoleOverview();
 }
 
 // ---- browse ----
@@ -142,6 +143,52 @@ async function loadAudit(){
     `<td class="muted">${esc(JSON.stringify(e.details||{}))}</td></tr>`).join("");
 }
 $("#a-refresh").addEventListener("click",()=>loadAudit().catch(e=>{$("#a-status").textContent=e.message;}));
+
+// ---- overview ----
+const fmtN=n=>Number(n||0).toLocaleString("en-US");
+async function loadConsoleOverview(){
+  $("#o-status").textContent="loading…";
+  const q=new URLSearchParams({hours:$("#o-hours").value});const t=$("#o-tenant").value.trim();if(t)q.set("tenant",t);
+  let d,live;
+  try{[d,live]=await Promise.all([j("/api/console/overview?"+q),j("/api/overview?tenant="+encodeURIComponent(t))]);}
+  catch(e){$("#o-status").textContent=e.message;return;}
+  $("#o-status").textContent="";$("#o-nohist").hidden=!!d.history;
+  const tot=d.totals||{};const pct=tot.searches?(100*tot.degraded/tot.searches):0;
+  const ms=v=>v==null?"n/a":Math.round(v)+" ms";
+  const cards=[
+    ["Memories",fmtN(live.points),fmtN(live.invalidated)+" retracted"],
+    ["Qdrant",live.qdrant===null?"n/a":live.qdrant?"up":"down",""],
+    ["Graph",live.memgraph===null?"not configured":live.memgraph?"up":"down",""],
+  ];
+  if(d.history){
+    cards.push(["Searches",fmtN(tot.searches),"in range"],
+      ["Degraded",pct.toFixed(1)+"%",fmtN(tot.degraded)+" searches"],
+      ["Latency p50 / p95",ms(d.p50_latency_ms_estimate)+" / "+ms(d.p95_latency_ms_estimate),"estimate from buckets"],
+      ["Embedded text",fmtN(d.embedded_chars)+" chars",d.embedding_cost_estimate!=null?"≈ $"+d.embedding_cost_estimate.toFixed(2)+" (estimate)":"no price set"]);
+  }
+  const k=$("#o-kpis");k.textContent="";
+  for(const [label,value,note] of cards){const c=el("div","card");c.append(el("b","",value),el("span","",label));if(note)c.appendChild(el("small","",note));k.appendChild(c);}
+  // chart: bucket hours into at most 48 columns
+  const series=d.series||[];const chart=$("#o-chart");chart.textContent="";$("#o-axis").textContent="";
+  if(!series.length){chart.appendChild(el("span","muted small","no data"));}
+  else{
+    const per=Math.max(1,Math.ceil(series.length/48));const cols=[];
+    for(let i=0;i<series.length;i+=per){const g=series.slice(i,i+per);
+      cols.push({hour:g[0].hour,s:g.reduce((a,x)=>a+x.searches,0),b:g.reduce((a,x)=>a+x.degraded,0)});}
+    const max=Math.max(1,...cols.map(c=>c.s));
+    for(const c of cols){const col=el("div","col");col.title=c.hour+":00 UTC · "+c.s+" searches, "+c.b+" degraded";
+      const bad=el("div","bad");bad.style.height=(100*c.b/max)+"%";
+      const ok=el("div","ok");ok.style.height=(100*(c.s-c.b)/max)+"%";col.append(bad,ok);chart.appendChild(col);}
+    const ax=$("#o-axis");const lab=h=>h.slice(5,10)+" "+h.slice(11)+"h";
+    ax.append(el("span","",lab(cols[0].hour)),el("span","",lab(cols[Math.floor(cols.length/2)].hour)),el("span","","now (UTC)"));
+  }
+  const tags=$("#o-tags");tags.textContent="";
+  for(const x of d.degraded_tags||[]){const li=el("li");li.append(el("span","mono",x.tag),el("b","",fmtN(x.count)));tags.appendChild(li);}
+  if(!(d.degraded_tags||[]).length)tags.appendChild(el("li","muted",d.history?"none in range":"no history"));
+}
+$("#o-refresh").addEventListener("click",loadConsoleOverview);
+$("#o-hours").addEventListener("change",loadConsoleOverview);
+$("#o-tenant").addEventListener("change",loadConsoleOverview);
 
 // ---- console helpers ----
 function el(tag,cls,text){const e=document.createElement(tag);if(cls)e.className=cls;if(text!=null)e.textContent=String(text);return e;}
@@ -346,8 +393,10 @@ async function probeManage(){
     if(e.status!==501)throw e;         // 401 -> boot() keybar; others surface
   }
   $("#mode").textContent="admin";
+  $('nav.tabs button[data-tab="overview"]').hidden=false;
   $('nav.tabs button[data-tab="search"]').hidden=false;
   $('nav.tabs button[data-tab="memory"]').hidden=false;
+  showTab("overview");
   // Quotas independently: a broken/unreadable quota store (503) must not hide the
   // otherwise-usable keys panel — and vice versa (external keys, local quotas).
   try{await loadQuotas();$('nav.tabs button[data-tab="quotas"]').hidden=false;}

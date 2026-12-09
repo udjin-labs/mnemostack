@@ -131,6 +131,7 @@ from mnemostack.recall.pipeline import FileStateStore, default_state_path
 from mnemostack.recall.reranker import RecallReranker
 from mnemostack.recall.retry import retry_weak_recall
 from mnemostack.remote_windows import member_retraction, source_retraction
+from mnemostack.stats import HourlyStats, stats_file_from_env
 from mnemostack.vector import VectorStore
 
 log = logging.getLogger(__name__)
@@ -941,6 +942,7 @@ class ServerConfig:
     reranker_backend: str = "llm"
     decisions_model: str = DEFAULT_DECISIONS_MODEL
     on_retracted: str = "reactivate"
+    stats_file: str | None = field(default_factory=stats_file_from_env)
 
     def __post_init__(self) -> None:
         SecretPolicy(self.secret_policy)
@@ -1355,6 +1357,7 @@ def _delete_memories(
 
 def build_app(config: ServerConfig | None = None) -> FastAPI:
     cfg = config or ServerConfig.from_env()
+    rollup = HourlyStats(cfg.stats_file)
     reranker: RecallReranker | None = None
     if cfg.reranker_backend == "decisions":
         reranker = build_decisions_reranker(cfg.decisions_model, cfg.arm_depth)
@@ -1910,6 +1913,7 @@ def build_app(config: ServerConfig | None = None) -> FastAPI:
         record_learning: bool = True,
         use_reranker: bool = True,
     ):
+        started = time.perf_counter()
         trace = RecallTrace()
         # Reranking is part of the full pipeline; if it was requested but the
         # LLM never initialized, that is a degradation worth surfacing. With
@@ -1981,6 +1985,11 @@ def build_app(config: ServerConfig | None = None) -> FastAPI:
                     counter("mnemostack.server.recall_retried", 1, labels={"tenant": tenant})
                 else:
                     counter("mnemostack.server.recall_retried", 1)
+        if record_learning and rollup.path is not None:
+            rollup.record_recall(
+                tenant, (time.perf_counter() - started) * 1000,
+                set(trace.degraded).difference(trace.notes),
+            )
         if cfg.auto_record_ior and record_learning:
             # Record into the caller's tenant partition so auto-IoR is per-tenant.
             record_recall_events(pipeline, results, tenant)
@@ -2432,6 +2441,7 @@ def build_app(config: ServerConfig | None = None) -> FastAPI:
                 window_size=cfg.remote_window_size,
                 on_retracted=cfg.on_retracted,
                 restore=req.restore,
+                rollup=rollup,
             )
         except IngestPolicyError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from None

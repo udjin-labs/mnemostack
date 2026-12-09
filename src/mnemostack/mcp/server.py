@@ -13,6 +13,7 @@ import logging
 import os
 import sys
 import threading
+import time
 from collections.abc import Callable, Mapping
 from datetime import datetime, timezone
 from typing import Annotated, Any
@@ -81,6 +82,7 @@ from ..recall.filters import validate_filters
 from ..recall.pipeline import FileStateStore, default_state_path
 from ..recall.reranker import RecallReranker
 from ..remote_windows import member_retraction
+from ..stats import HourlyStats, stats_file_from_env
 from ..vector import VectorStore
 
 log = logging.getLogger(__name__)
@@ -363,6 +365,7 @@ def build_server(
     # Lazy-initialize components so server boots even if e.g. GEMINI_API_KEY missing.
     # Tool calls can run concurrently; the lock makes each component initialize
     # exactly once instead of racing into duplicate providers/clients.
+    rollup = HourlyStats(stats_file_from_env())
     _components: dict[str, Any] = {}
     _components_lock = threading.RLock()
 
@@ -591,6 +594,7 @@ def build_server(
         as_of: str | None = None,
         tenant: str | None = None,
     ) -> tuple[list[Any], RecallTrace]:
+        started = time.perf_counter()
         trace = RecallTrace()
         recaller = _get_recaller()
         try:
@@ -623,6 +627,11 @@ def build_server(
             results = recall_middleware(recall_flow, recaller, query, limit, **flow_kwargs)
         else:
             results = recall_flow(recaller, query, limit, **flow_kwargs)
+        if rollup.path is not None:
+            rollup.record_recall(
+                tenant, (time.perf_counter() - started) * 1000,
+                set(trace.degraded).difference(trace.notes),
+            )
         return results, trace
 
     def _get_feedback_pipeline():
@@ -1227,6 +1236,7 @@ def build_server(
                     window_size=remote_window_size,
                     on_retracted=on_retracted,
                     restore=restore,
+                    rollup=rollup,
                 )
             except IngestPolicyError as e:
                 return {"ok": False, "error": _error_text(e, transport), "error_kind": "ingest_policy"}

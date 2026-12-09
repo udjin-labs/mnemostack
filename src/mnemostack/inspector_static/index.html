@@ -11,6 +11,7 @@
  <span class="err" id="keyerr"></span>
 </div>
 <nav class="tabs">
+ <button data-tab="overview" hidden>Overview</button>
  <button data-tab="browse" class="active">Browse</button>
  <button data-tab="search" hidden>Search</button>
  <button data-tab="memory" hidden>Memory</button>
@@ -31,6 +32,31 @@
  <table><thead><tr><th>id</th><th>source</th><th>text</th><th>state</th></tr></thead>
  <tbody id="rows"></tbody></table>
  <pre id="detail" hidden></pre>
+</section>
+
+<section id="tab-overview" hidden>
+ <div class="bar">
+  <label>tenant <input type="text" id="o-tenant" list="tenant-ids" placeholder="all tenants" size="14"></label>
+  <label>range <select id="o-hours"><option value="24">last 24 hours</option><option value="168">last 7 days</option><option value="720">last 30 days</option></select></label>
+  <button type="button" id="o-refresh">Refresh</button>
+  <span class="muted small" id="o-status"></span>
+ </div>
+ <div class="panel" id="o-nohist" hidden>
+  <b>No history yet.</b> Set <span class="mono">MNEMOSTACK_STATS_FILE</span> to the same path on the server, the MCP server and this console, then restart them. Until then this page shows live status only.
+ </div>
+ <div class="kpis" id="o-kpis"></div>
+ <div class="split">
+  <section class="panel main-col" aria-label="Searches over time">
+   <div class="bar small chart-head"><h2 class="h2 grow">Searches</h2>
+    <span><span class="key ok-key"></span>ok</span><span><span class="key bad-key"></span>degraded</span></div>
+   <div class="chart" id="o-chart" role="img" aria-label="Searches per hour, split into ok and degraded"></div>
+   <div class="axis small muted" id="o-axis"></div>
+  </section>
+  <section class="panel side-col" aria-label="Degraded tags">
+   <h2 class="h2">Most frequent degraded signals</h2>
+   <ol class="tags" id="o-tags"></ol>
+  </section>
+ </div>
 </section>
 
 <section id="tab-search" hidden>

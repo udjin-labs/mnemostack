@@ -61,3 +61,17 @@
  dl.meta{display:grid;grid-template-columns:max-content 1fr;gap:.2rem 1rem;margin:.6rem 0;font-size:.85rem}
  dl.meta dt{opacity:.65} dl.meta dd{margin:0;word-break:break-word}
  .actions{border-top:1px solid #8883;padding-top:.8rem;margin-top:.8rem}
+ /* console: overview */
+ .kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(10rem,1fr));gap:.6rem;margin-bottom:1rem}
+ .kpis .card{min-width:0}
+ .kpis .card small{display:block;opacity:.65;font-size:.78rem}
+ .chart{height:160px;display:flex;align-items:flex-end;gap:2px;border-bottom:1px solid #8884}
+ .chart .col{flex:1 1 0;min-width:1px;display:flex;flex-direction:column;justify-content:flex-end;height:100%}
+ .chart .ok{background:#2f4fc4}.chart .bad{background:#d9731f}
+ .axis{display:flex;justify-content:space-between;margin-top:.25rem}
+ .chart-head{margin-bottom:.4rem}
+ .key{display:inline-block;width:.65rem;height:.65rem;border-radius:2px;margin-right:.3rem;vertical-align:middle}
+ .ok-key{background:#2f4fc4}.bad-key{background:#d9731f}
+ ol.tags{list-style:none;padding:0;margin:0}
+ ol.tags li{display:flex;gap:.5rem;padding:.35rem 0;border-bottom:1px solid #8883;font-size:.85rem}
+ ol.tags li .mono{flex:1;min-width:0;word-break:break-all}

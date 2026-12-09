@@ -32,6 +32,8 @@ Install the server extra: ``pip install 'mnemostack[server]'``.
 from __future__ import annotations
 
 import logging
+import math
+import os
 import threading
 from pathlib import Path
 from types import SimpleNamespace
@@ -82,6 +84,7 @@ from mnemostack.server import (
     _make_probe_client,
     build_app,
 )
+from mnemostack.stats import HourlyStats
 from mnemostack.vector import VectorStore
 from mnemostack.vector.qdrant import (
     TENANT_ID_KEY,
@@ -383,6 +386,27 @@ def build_inspector_app(config: ServerConfig | None = None) -> FastAPI:
         if mutation and not effective:
             raise HTTPException(status_code=400, detail="tenant is required")
         return effective
+
+    rollup = HourlyStats(cfg.stats_file)
+
+    @app.get("/api/console/overview")
+    def console_overview(
+        tenant: str | None = None, hours: int = 24, _p=_admin
+    ) -> dict[str, Any]:
+        if hours not in (24, 168, 720):
+            raise HTTPException(status_code=422, detail="hours must be 24, 168, or 720")
+        overview = rollup.read_summary(tenant or None, hours)
+        raw_price = os.environ.get("MNEMOSTACK_EMBED_PRICE_PER_MTOK")
+        if raw_price:
+            try:
+                price = float(raw_price)
+            except ValueError:
+                return overview
+            if math.isfinite(price) and price >= 0:
+                cost = (overview["embedded_chars"] / 4_000_000) * price
+                if math.isfinite(cost):
+                    overview["embedding_cost_estimate"] = cost
+        return overview
 
     @app.post("/api/console/recall")
     async def console_recall(body: _ConsoleRecall, _p=_admin) -> dict[str, Any]:
