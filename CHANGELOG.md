@@ -6,6 +6,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [3.7.1] - 2026-12-09
+
 ### Fixed
 - Validate Qdrant-backed in-memory BM25 hits against current payloads and
   omit deleted, retracted, or edited hits from the default view. Call
