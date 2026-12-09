@@ -63,6 +63,7 @@ from ..recall import (
     RERANK_MODES,
     AnswerGenerator,
     BM25Retriever,
+    CrossTenantRecallError,
     MemgraphRetriever,
     Recaller,
     RecallTrace,
@@ -596,37 +597,44 @@ def build_server(
     ) -> tuple[list[Any], RecallTrace]:
         started = time.perf_counter()
         trace = RecallTrace()
-        recaller = _get_recaller()
         try:
-            call_reranker = _get_reranker()
-        except Exception:  # noqa: BLE001 — LLM not configured; recall still works
-            call_reranker = None
-            trace.mark("reranker:unavailable")
-        flow_kwargs: dict[str, Any] = dict(
-            pipeline=_get_pipeline(),
-            reranker=call_reranker,
-            filters=filters,
-            trace=trace,
-            # Per-call budget wins; unset falls back to the server-wide default.
-            token_budget=(
-                token_budget_override
-                if token_budget_override is not None
-                else default_token_budget
-            ),
-            include_invalidated=include_invalidated,
-            as_of=as_of,
-            tenant=tenant,
-        )
-        if arm_depth is not None:
-            flow_kwargs.update(vector_limit=arm_depth, bm25_limit=arm_depth)
-        if recall_middleware is not None:
-            # The middleware receives the REAL flow as its first argument, so
-            # it can wrap policy around the call (widen pools, merge, re-rank)
-            # and forward **kwargs unchanged — it never has to reproduce
-            # recall_flow's keyword contract.
-            results = recall_middleware(recall_flow, recaller, query, limit, **flow_kwargs)
-        else:
-            results = recall_flow(recaller, query, limit, **flow_kwargs)
+            recaller = _get_recaller()
+            try:
+                call_reranker = _get_reranker()
+            except Exception:  # noqa: BLE001 — LLM not configured; recall still works
+                call_reranker = None
+                trace.mark("reranker:unavailable")
+            flow_kwargs: dict[str, Any] = dict(
+                pipeline=_get_pipeline(),
+                reranker=call_reranker,
+                filters=filters,
+                trace=trace,
+                # Per-call budget wins; unset falls back to the server-wide default.
+                token_budget=(
+                    token_budget_override
+                    if token_budget_override is not None
+                    else default_token_budget
+                ),
+                include_invalidated=include_invalidated,
+                as_of=as_of,
+                tenant=tenant,
+            )
+            if arm_depth is not None:
+                flow_kwargs.update(vector_limit=arm_depth, bm25_limit=arm_depth)
+            if recall_middleware is not None:
+                # The middleware receives the REAL flow as its first argument, so
+                # it can wrap policy around the call (widen pools, merge, re-rank)
+                # and forward **kwargs unchanged — it never has to reproduce
+                # recall_flow's keyword contract.
+                results = recall_middleware(recall_flow, recaller, query, limit, **flow_kwargs)
+            else:
+                results = recall_flow(recaller, query, limit, **flow_kwargs)
+        except CrossTenantRecallError:
+            raise
+        except Exception:
+            if rollup.path is not None:
+                rollup.record_recall(tenant, (time.perf_counter() - started) * 1000, ["recall:error"])
+            raise
         if rollup.path is not None:
             rollup.record_recall(
                 tenant, (time.perf_counter() - started) * 1000,

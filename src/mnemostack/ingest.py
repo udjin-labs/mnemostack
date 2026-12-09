@@ -8,8 +8,7 @@ tell me what actually changed."
 That is what this module provides.
 
     from mnemostack.embeddings import get_provider
-    from mnemostack.stats import HourlyStats, stats_file_from_env
-from mnemostack.vector import VectorStore
+    from mnemostack.vector import VectorStore
     from mnemostack.ingest import Ingestor, IngestItem
 
     emb = get_provider("gemini")
@@ -1197,6 +1196,7 @@ def ingest_remote_items(
                 max_points=max_points,
                 text_key=text_key,
                 secret_policy=secret_policy,
+                rollup=rollup,
             )
         return results
 

@@ -340,6 +340,7 @@ def _admin_client(monkeypatch, tmp_path):
     Returns (client, admin_key, read_key, keys_file, quotas_file)."""
     from mnemostack.auth import FileKeyStore
 
+    monkeypatch.setenv("MNEMOSTACK_JOBS_FILE", str(tmp_path / "jobs.sqlite"))
     store = _seeded_store()
     monkeypatch.setattr(insp, "get_provider", lambda *a, **k: _FakeProvider())
     monkeypatch.setattr(insp, "VectorStore", lambda **_: store)
@@ -515,6 +516,7 @@ class _VerifyOnlyStore:
 def _external_admin_client(monkeypatch, tmp_path):
     from mnemostack.auth import SCOPES, Principal
 
+    monkeypatch.setenv("MNEMOSTACK_JOBS_FILE", str(tmp_path / "jobs.sqlite"))
     store = _seeded_store()
     monkeypatch.setattr(insp, "get_provider", lambda *a, **k: _FakeProvider())
     monkeypatch.setattr(insp, "VectorStore", lambda **_: store)

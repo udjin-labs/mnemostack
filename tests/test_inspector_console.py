@@ -17,7 +17,8 @@ from test_inspector import _FakeProvider, _seeded_store  # noqa: E402
 import mnemostack.inspector as inspector  # noqa: E402
 import mnemostack.server as server  # noqa: E402
 from mnemostack import cli, jobs  # noqa: E402
-from mnemostack.auth import FileKeyStore  # noqa: E402
+from mnemostack.auth import FileKeyStore, KeyStoreError  # noqa: E402
+from mnemostack.quotas import FileQuotaStore  # noqa: E402
 from mnemostack.stats import HourlyStats  # noqa: E402
 
 
@@ -27,8 +28,12 @@ def console(monkeypatch, tmp_path):
     for module in (inspector, server):
         monkeypatch.setattr(module, "VectorStore", lambda **_: store)
         monkeypatch.setattr(module, "_make_probe_client", lambda *a, **k: store.client)
+    alias_client = Mock()
+    alias_client.get_aliases.side_effect = store.client.get_aliases
+    monkeypatch.setattr(jobs, "QdrantClient", Mock(return_value=alias_client))
     monkeypatch.setattr(server, "get_provider", lambda *a, **k: _FakeProvider())
     monkeypatch.setenv("MNEMOSTACK_AUDIT_FILE", str(tmp_path / "audit.jsonl"))
+    monkeypatch.setenv("MNEMOSTACK_JOBS_FILE", str(tmp_path / "jobs.sqlite"))
     keys = FileKeyStore(tmp_path / "keys.json")
     admin_id, admin_key = keys.issue("ops", ["admin"])
     _, read_key = keys.issue("alpha", ["read"])
@@ -114,6 +119,58 @@ def test_console_new_tenant(console, tmp_path):
     }
     assert len(changes) == 2
     assert created["key"] not in str(events)
+
+
+@pytest.mark.parametrize("existing", [False, True])
+def test_console_new_tenant_restores_quota_after_key_failure(
+    console, monkeypatch, tmp_path, existing,
+):
+    make_client, _, admin, _ = console
+    quotas = FileQuotaStore(tmp_path / "quotas.json")
+    original = quotas.set("new", max_points=10, max_rps=2) if existing else None
+    save = FileKeyStore._save
+
+    def fail_provision(self, records):
+        if any(record["tenant"] == "new" for record in records):
+            assert quotas.get("new").max_points == 30
+            raise KeyStoreError("cannot write key")
+        save(self, records)
+
+    monkeypatch.setattr(FileKeyStore, "_save", fail_provision)
+    response = make_client().post("/api/console/tenants", headers=admin, json={
+        "tenant": "new", "scopes": ["read"], "max_points": 30,
+    })
+    assert response.status_code == 503
+    assert quotas.get("new") == original
+
+
+def test_console_all_tenant_overview_requires_admin(console):
+    make_client, _, admin, reader = console
+    path = "/api/overview?all_tenants=true"
+    assert make_client(auth=False).get(path).status_code == 403
+    client = make_client()
+    assert client.get(path, headers=reader).status_code == 403
+    response = client.get(path, headers=admin)
+    assert response.status_code == 200
+    assert response.json()["points"] == 3
+    assert response.json()["invalidated"] == 1
+    legacy = client.get("/api/overview", headers=admin)
+    assert legacy.json()["points"] == 0
+    assert legacy.json()["invalidated"] == 0
+
+
+def test_console_jobs_unavailable_does_not_block_inspector(console, monkeypatch, tmp_path):
+    make_client, _, admin, _ = console
+    monkeypatch.setenv("MNEMOSTACK_JOBS_FILE", str(tmp_path))
+    client = make_client()
+    assert client.get("/api/overview", headers=admin).status_code == 200
+    for response in (
+        client.get("/api/console/jobs", headers=admin),
+        client.post("/api/console/jobs", headers=admin, json={"kind": "snapshot"}),
+        client.post("/api/console/jobs/example/cancel", headers=admin),
+    ):
+        assert response.status_code == 503
+        assert "MNEMOSTACK_JOBS_FILE" in response.json()["detail"]
 
 
 def test_console_jobs_routes(console, monkeypatch):
@@ -211,7 +268,7 @@ def test_console_alias_set_audits_admin(console):
     assert client.get(route, headers=admin).json() == {"aliases": {"live": "mt"}}
     events = client.get("/api/audit", headers=admin).json()["events"]
     event, = [event for event in events if event["action"] == "collection.alias"]
-    assert event["details"] == body
+    assert event["details"] == {**body, "allow_dimension_change": False, "allow_incomplete": False}
     assert event["actor"] == f"key:{admin_id}"
 
 
@@ -221,12 +278,12 @@ def test_console_reembed_job_reports_progress_and_cancels(console, monkeypatch):
     monkeypatch.setattr(jobs, "VectorStore", Mock())
     monkeypatch.setattr(jobs, "get_provider", Mock())
 
-    def run(source, target, provider, *, text_key, batch_size, progress, cancel):
+    def run(source, target, provider, *, text_key, batch_size, progress, cancel, jobs_path):
         progress(1, 3)
         entered.set()
         assert release.wait(5)
         assert cancel.is_set()
-        return 1
+        return jobs.reembed.ReembedResult(1, 0)
 
     monkeypatch.setattr(jobs.reembed, "run", run)
     audit = jobs._audit

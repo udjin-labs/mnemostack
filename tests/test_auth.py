@@ -55,6 +55,27 @@ def test_verify_across_instances_reads_from_disk(tmp_path):
     assert _store(tmp_path).verify(key).tenant == "acme"
 
 
+def test_usage_update_skips_busy_lock_and_preserves_other_keys(tmp_path, monkeypatch):
+    pytest.importorskip("fcntl")
+    writer = FileKeyStore(tmp_path / "keys.json")
+    reader = FileKeyStore(writer.path)
+    first_id, first_key = writer.issue(tenant="alpha", scopes=["read"])
+    second_id, second_key = writer.issue(tenant="beta", scopes=["read"])
+    save = writer._save_usage
+
+    def save_while_busy(usage):
+        assert reader.verify(second_key).tenant == "beta"
+        assert not writer.usage_path.exists()
+        save(usage)
+
+    monkeypatch.setattr(writer, "_save_usage", save_while_busy)
+    assert writer.verify(first_key).tenant == "alpha"
+    assert set(writer._load_usage()) == {first_id}
+
+    assert reader.verify(second_key).tenant == "beta"
+    assert set(writer._load_usage()) == {first_id, second_id}
+
+
 def test_scopes_admin_implies_all():
     admin = Principal("acme", frozenset({"admin"}))
     assert admin.can("read") and admin.can("write") and admin.can("admin")

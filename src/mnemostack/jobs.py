@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+import atexit
+import errno
 import logging
 import os
 import sqlite3
+import sys
 import threading
+import time
 import uuid
 from collections.abc import Iterator
 from contextlib import ExitStack, closing, contextmanager
@@ -29,6 +33,10 @@ class JobConflictError(RuntimeError):
     """The collection is busy or the job cannot be cancelled."""
 
 
+class JobLockError(RuntimeError):
+    """Another inspector holds the jobs file lock."""
+
+
 class _Cancelled(Exception):
     """Raised at a cooperative checkpoint."""
 
@@ -36,9 +44,21 @@ class _Cancelled(Exception):
 def default_jobs_path() -> Path:
     if path := os.environ.get("MNEMOSTACK_JOBS_FILE"):
         return Path(path).expanduser()
+    name = "jobs.sqlite"
     if audit := os.environ.get("MNEMOSTACK_AUDIT_FILE"):
-        return Path(audit).expanduser().with_name("jobs.sqlite")
-    return Path.home() / ".local" / "state" / "mnemostack" / "jobs.sqlite"
+        return Path(audit).expanduser().with_name(name)
+    return Path.home() / ".local" / "state" / "mnemostack" / name
+
+
+def _lock_file(fd: int) -> None:
+    if sys.platform == "win32":
+        import msvcrt
+
+        msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+    else:
+        import fcntl
+
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
 
 def _now() -> str:
@@ -68,16 +88,38 @@ class JobRunner:
     def __init__(
         self, path: str | Path, *, collection: str, qdrant: str,
         text_key: str = "text", embedding_timeout: int | None = None,
+        ollama_host: str | None = None, snapshot_timeout: int = 600,
     ):
         self.path = Path(path)
         self.collection = collection
         self.qdrant = qdrant
         self.text_key = text_key
         self.embedding_timeout = embedding_timeout
+        self.ollama_host = ollama_host
+        self.snapshot_timeout = snapshot_timeout
         self._lock = threading.Lock()
         self._active: dict[str, threading.Event] = {}
         self.path.parent.mkdir(parents=True, exist_ok=True)
+        database = self.path.resolve()
+        lock_path = database.with_name(database.name + ".lock")
+        lock_file = lock_path.open("a+b")
+        try:
+            try:
+                _lock_file(lock_file.fileno())
+            except OSError as e:
+                if e.errno in {errno.EACCES, errno.EAGAIN, errno.EDEADLK}:
+                    raise JobLockError(f"jobs are run by another inspector using {self.path}") from e
+                raise
+            self._initialize()
+        except BaseException:
+            lock_file.close()
+            raise
+        # Keep the descriptor alive even if the inspector app is discarded.
+        atexit.register(lock_file.close)
+
+    def _initialize(self) -> None:
         with self._db() as db:
+            db.execute("BEGIN IMMEDIATE")
             db.execute("""
                 CREATE TABLE IF NOT EXISTS jobs (
                     id TEXT PRIMARY KEY,
@@ -89,17 +131,19 @@ class JobRunner:
                     started_at TEXT,
                     finished_at TEXT,
                     error TEXT,
-                    actor TEXT NOT NULL
+                    actor TEXT NOT NULL,
+                    host TEXT,
+                    pid INTEGER
                 )
-            """)
-            db.execute("""
-                CREATE UNIQUE INDEX IF NOT EXISTS jobs_active_collection ON jobs(collection)
-                WHERE status IN ('queued', 'running')
             """)
             interrupted = db.execute("""
                 UPDATE jobs SET status = 'failed', finished_at = ?, error = ?
                 WHERE status IN ('queued', 'running') RETURNING *
             """, (_now(), "interrupted by restart")).fetchall()
+            db.execute("""
+                CREATE UNIQUE INDEX IF NOT EXISTS jobs_active_collection ON jobs(collection)
+                WHERE status IN ('queued', 'running')
+            """)
         for job in interrupted:
             _audit("job.finish", job)
 
@@ -129,8 +173,6 @@ class JobRunner:
             raise ValueError("collection must be a non-empty string")
         collection = collection.strip()
         if kind == "reembed":
-            if collection == self.collection:
-                raise ValueError("source and target must be different collections")
             provider = options.get("provider")
             if not isinstance(provider, str) or provider.lower() not in list_providers():
                 raise ValueError("reembed requires a registered embedding provider")
@@ -146,6 +188,18 @@ class JobRunner:
             if not isinstance(schema, str) or schema not in VectorStore.PAYLOAD_INDEX_SCHEMAS:
                 allowed_schemas = ", ".join(sorted(VectorStore.PAYLOAD_INDEX_SCHEMAS))
                 raise ValueError(f"payload_index requires a schema from: {allowed_schemas}")
+
+        with closing(QdrantClient(url=self.qdrant)) as client:
+            aliases = reembed.aliases(client)
+        if kind == "reembed":
+            if collection in aliases:
+                raise ValueError("target must be a physical collection name")
+            source = aliases.get(self.collection, self.collection)
+            if collection == source:
+                raise ValueError("source and target must be different collections")
+            options = {**options, "source": source}
+        else:
+            collection = aliases.get(collection, collection)
 
         job_id = uuid.uuid4().hex
         with self._lock:
@@ -211,21 +265,26 @@ class JobRunner:
                     (_now(), job_id),
                 )
             if kind == "text_index":
-                cli.ensure_text_indexes(collection, self.qdrant, cli._lexical_gate_fields())
+                cli.ensure_text_indexes(collection, self.qdrant, [self.text_key])
             elif kind == "payload_index":
                 message = cli.ensure_payload_index(
                     collection, self.qdrant, options["field"], options["schema"],
                 )
             elif kind == "sparse_backfill":
-                store = cli.prepare_sparse_backfill(collection, self.qdrant)
+                store = cli.prepare_sparse_backfill(collection, self.qdrant, text_key=self.text_key)
                 checkpoint()
                 updated = store.backfill_sparse_text(on_batch=lambda _: checkpoint())
                 message = f"Updated {updated} points"
             elif kind == "reembed":
-                processed = self._reembed(job_id, collection, options, cancel)
-                message = f"Processed {processed} points"
+                result = self._reembed(job_id, collection, options, cancel)
+                message = (
+                    f"Processed {result.processed} points, skipped {result.skipped} "
+                    "without usable text (missing, blank, or non-string). "
+                    f"Reconciled: deleted {result.deleted}, re-embedded {result.reembedded}, "
+                    f"updated payloads for {result.payload_updated}"
+                )
             else:
-                client = QdrantClient(url=self.qdrant)
+                client = QdrantClient(url=self.qdrant, timeout=self.snapshot_timeout)
                 try:
                     snapshot = client.create_snapshot(collection_name=collection, wait=True)
                     if snapshot is None:
@@ -238,25 +297,31 @@ class JobRunner:
         except Exception as e:  # noqa: BLE001 — persist worker failures for the operator
             status = "failed"
             error = str(e) or type(e).__name__
-        with self._lock:
-            if status == "succeeded" and cancel.is_set():
-                status = "cancelled"
-            if status == "cancelled":
-                message = "Cancelled"
-            try:
-                self._finish(
-                    job_id, status, message, error,
-                    reembed_details={"source": self.collection, "provider": options["provider"]}
-                    if kind == "reembed" else None,
-                )
-            except sqlite3.Error:
-                log.exception("could not persist completion of job %s", job_id)
-            finally:
-                del self._active[job_id]
+        retry_delay = 0.1
+        while True:
+            with self._lock:
+                if status == "succeeded" and cancel.is_set():
+                    status = "cancelled"
+                final_message = message
+                if status == "cancelled":
+                    final_message = f"Cancelled. {message}" if message else "Cancelled"
+                try:
+                    self._finish(
+                        job_id, status, final_message, error,
+                        reembed_details={"source": options["source"], "provider": options["provider"]}
+                        if kind == "reembed" else None,
+                    )
+                except (OSError, sqlite3.Error) as exc:
+                    log.warning("could not persist completion of job %s; retrying: %s", job_id, exc)
+                else:
+                    del self._active[job_id]
+                    break
+            time.sleep(retry_delay)
+            retry_delay = min(retry_delay * 2, 30)
 
     def _reembed(
         self, job_id: str, collection: str, options: dict[str, Any], cancel: threading.Event,
-    ) -> int:
+    ) -> reembed.ReembedResult:
         def progress(done: int, total: int) -> None:
             with self._db() as db:
                 db.execute(
@@ -266,17 +331,17 @@ class JobRunner:
 
         name = options["provider"]
         provider = get_provider(name, **provider_kwargs(
-            name, model=options.get("model"), ollama_host=options.get("host"),
+            name, model=options.get("model"), ollama_host=options.get("host") or self.ollama_host,
             timeout=self.embedding_timeout,
         ))
         with ExitStack() as stack:
-            source = VectorStore(self.collection, dimension=1, host=self.qdrant)
+            source = VectorStore(options["source"], dimension=1, host=self.qdrant)
             stack.callback(source.client.close)
             target = VectorStore(collection, dimension=1, host=self.qdrant)
             stack.callback(target.client.close)
             return reembed.run(
                 source, target, provider, text_key=self.text_key, batch_size=64,
-                progress=progress, cancel=cancel,
+                progress=progress, cancel=cancel, jobs_path=self.path,
             )
 
     def _finish(

@@ -18,6 +18,7 @@ import json
 import os
 import sys
 from contextlib import ExitStack, closing
+from dataclasses import asdict
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -1693,8 +1694,12 @@ def ensure_payload_index(collection: str, qdrant: str, field: str, schema: str) 
     return _maintenance_store(collection, qdrant).ensure_payload_index(field, schema)
 
 
-def prepare_sparse_backfill(collection: str, qdrant: str) -> VectorStore:
-    store = _maintenance_store(collection, qdrant, sparse_text=True, text_key=_payload_schema()[0])
+def prepare_sparse_backfill(
+    collection: str, qdrant: str, *, text_key: str | None = None,
+) -> VectorStore:
+    if text_key is None:
+        text_key = _payload_schema()[0]
+    store = _maintenance_store(collection, qdrant, sparse_text=True, text_key=text_key)
     # Only validate the sparse space. The dense dimension is a placeholder.
     store.ensure_sparse_space(require_backfilled=False)
     return store
@@ -3994,7 +3999,10 @@ def cmd_reembed(args: argparse.Namespace) -> int:
     try:
         with ExitStack() as stack:
             text_key = _payload_schema()[0]
-            source = VectorStore(args.source, dimension=1, host=args.qdrant, text_key=text_key)
+            source = VectorStore(
+                args.source, dimension=1, host=args.qdrant, text_key=text_key,
+                **_quantization_store_kwargs(args),
+            )
             stack.callback(source.client.close)
             if action == "estimate":
                 result = reembed.estimate(
@@ -4005,11 +4013,11 @@ def cmd_reembed(args: argparse.Namespace) -> int:
                 stack.callback(target.client.close)
                 provider = get_provider(args.provider, **_provider_kwargs_from_args(args))
                 if action == "run":
-                    done = reembed.run(
+                    migration = reembed.run(
                         source, target, provider, text_key=text_key, batch_size=args.batch_size,
                         progress=lambda done, total: print(f"{done}/{total}", file=sys.stderr),
                     )
-                    result = {"processed": done}
+                    result = asdict(migration)
                 else:
                     source_provider = get_provider(args.source_provider, **args.source_provider_kw)
                     result = reembed.compare(
@@ -4034,11 +4042,20 @@ def cmd_reembed(args: argparse.Namespace) -> int:
 
 def cmd_alias(args: argparse.Namespace) -> int:
     setting = args.alias_action == "set"
-    details = {"alias": args.alias, "collection": args.collection} if setting else {}
+    details = {
+        "alias": args.alias,
+        "collection": args.collection,
+        "allow_dimension_change": args.allow_dimension_change,
+        "allow_incomplete": args.allow_incomplete,
+    } if setting else {}
     try:
         with closing(QdrantClient(url=args.qdrant)) as client:
             if setting:
-                reembed.switch_alias(client, args.alias, args.collection)
+                reembed.switch_alias(
+                    client, args.alias, args.collection,
+                    allow_dimension_change=args.allow_dimension_change,
+                    allow_incomplete=args.allow_incomplete,
+                )
                 result = {args.alias.strip(): args.collection.strip()}
             else:
                 result = reembed.aliases(client)
@@ -4152,6 +4169,9 @@ def build_parser(config_light: bool = False) -> argparse.ArgumentParser:
                 command.set_defaults(
                     source_provider=cfg.embedding.provider,
                     source_provider_kw=cfg.embedding_provider_kwargs(),
+                    _quant_rescore=cfg.vector.quantization_rescore,
+                    _quant_oversampling=cfg.vector.quantization_oversampling,
+                    _hnsw_ef=cfg.vector.hnsw_ef,
                 )
 
     p_alias = sub.add_parser("alias", help="Manage Qdrant collection aliases")
@@ -4162,6 +4182,14 @@ def build_parser(config_light: bool = False) -> argparse.ArgumentParser:
         if action == "set":
             command.add_argument("alias")
             command.add_argument("collection")
+            command.add_argument(
+                "--allow-dimension-change", action="store_true",
+                help="Allow different vector dimensions",
+            )
+            command.add_argument(
+                "--allow-incomplete", action="store_true",
+                help="Allow an incomplete re-embed target in an emergency",
+            )
         command.set_defaults(func=cmd_alias)
 
     p_health = sub.add_parser("health", parents=[common], help="Check stack health")

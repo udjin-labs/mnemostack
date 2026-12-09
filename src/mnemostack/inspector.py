@@ -34,6 +34,7 @@ from __future__ import annotations
 import logging
 import math
 import os
+import sqlite3
 import threading
 from collections.abc import Callable
 from contextlib import closing
@@ -69,7 +70,7 @@ from mnemostack.embeddings.roles import (
     embed_query_via,
 )
 from mnemostack.ingest import coerce_point_ids, validate_remote_ids
-from mnemostack.jobs import JobConflictError, JobRunner, default_jobs_path
+from mnemostack.jobs import JobConflictError, JobLockError, JobRunner, default_jobs_path
 from mnemostack.recall.filters import validate_filters
 from mnemostack.server import (
     AnswerRequest,
@@ -197,11 +198,14 @@ class _ReembedCompare(BaseModel):
     target: str = Field(min_length=1)
     provider: str = Field(min_length=1)
     model: str | None = Field(None, min_length=1)
+    host: str | None = Field(None, min_length=1)
 
 
 class _AliasSet(BaseModel):
     alias: str = Field(min_length=1)
     collection: str = Field(min_length=1)
+    allow_dimension_change: bool = False
+    allow_incomplete: bool = False
 
 
 class _ConsoleQuery(BaseModel):
@@ -242,13 +246,23 @@ def build_inspector_app(config: ServerConfig | None = None) -> FastAPI:
         # hides the Keys panel (quotas remain manageable either way).
         key_store = make_key_store(cfg.keys_file)
         quota_store = FileQuotaStore(cfg.quotas_file)
-    jobs = (
-        JobRunner(
-            default_jobs_path(), collection=cfg.collection, qdrant=cfg.qdrant_url,
-            text_key=cfg.text_key, embedding_timeout=cfg.embedding_timeout,
-        )
-        if cfg.auth_enabled else None
+    jobs = None
+    jobs_unavailable = (
+        "Job storage unavailable. Set MNEMOSTACK_JOBS_FILE to a writable SQLite path."
     )
+    if cfg.auth_enabled:
+        try:
+            jobs = JobRunner(
+                default_jobs_path(), collection=cfg.collection, qdrant=cfg.qdrant_url,
+                text_key=cfg.text_key, embedding_timeout=cfg.embedding_timeout,
+                ollama_host=cfg.ollama_host,
+                snapshot_timeout=int(os.environ.get("MNEMOSTACK_SNAPSHOT_TIMEOUT", "600")),
+            )
+        except JobLockError as e:
+            jobs_unavailable = str(e)
+            log.warning("%s", e)
+        except (OSError, sqlite3.Error, RuntimeError, ValueError) as e:
+            log.warning("job storage unavailable: %s", e)
     keys_manageable = all(
         hasattr(key_store, m) for m in ("issue", "revoke_guarded", "list_keys")
     )
@@ -429,7 +443,7 @@ def build_inspector_app(config: ServerConfig | None = None) -> FastAPI:
             raise HTTPException(status_code=422, detail="hours must be 24, 168, or 720")
         overview = rollup.read_summary(tenant or None, hours)
         raw_price = os.environ.get("MNEMOSTACK_EMBED_PRICE_PER_MTOK")
-        if raw_price:
+        if raw_price and "history_error" not in overview:
             try:
                 price = float(raw_price)
             except ValueError:
@@ -447,10 +461,12 @@ def build_inspector_app(config: ServerConfig | None = None) -> FastAPI:
         req = RecallRequest(
             **body.model_dump(exclude={"tenant", "compare"}), include_trace=True
         )
-        response = await backend.recall(req, tenant, record=False)
+        response = await backend.recall(req, tenant, record=False, record_stats=False)
         result = response.model_dump()
         if body.compare:
-            comparison = await backend.recall(req, tenant, record=False, use_reranker=False)
+            comparison = await backend.recall(
+                req, tenant, record=False, record_stats=False, use_reranker=False,
+            )
             result["without_reranker"] = comparison.model_dump()["results"]
             result["without_reranker_degraded"] = comparison.degraded
             result["without_reranker_notes"] = comparison.notes
@@ -464,7 +480,9 @@ def build_inspector_app(config: ServerConfig | None = None) -> FastAPI:
         if not backend.answer_available:
             raise HTTPException(status_code=501, detail="answer generator unavailable")
         req = AnswerRequest(**body.model_dump(exclude={"tenant"}), include_trace=True)
-        return await backend.answer(req, _console_tenant(body.tenant), record=False)
+        return await backend.answer(
+            req, _console_tenant(body.tenant), record=False, record_stats=False,
+        )
 
     @app.get("/api/console/memory/{id}")
     def console_memory(
@@ -678,18 +696,23 @@ def build_inspector_app(config: ServerConfig | None = None) -> FastAPI:
                 }
 
     @app.get("/api/overview")
-    def overview(tenant: str = Query(""), _p=_browse) -> dict[str, Any]:
-        # tenant="" browses unscoped: all points, including a legacy single-tenant
-        # collection whose points carry no tenant_id. A named tenant scopes counts.
+    def overview(
+        tenant: str = Query(""), all_tenants: bool = False, _p=_browse,
+    ) -> dict[str, Any]:
+        if all_tenants and _p is None:
+            raise HTTPException(status_code=403, detail="all-tenant counts require an admin key")
         scoped = tenant or None
         ok = _qdrant_ok()  # short-timeout probe up front so a down Qdrant is prompt
         points = 0
         invalidated = 0
         if ok:
             try:
-                if scoped:
+                if all_tenants:
+                    points = store.client.count(collection_name=cfg.collection, exact=True).count
+                    inv_must: list[Any] = []
+                elif scoped:
                     points = store.count(tenant=scoped)
-                    inv_must: list[Any] = [_tenant_condition(scoped)]
+                    inv_must = [_tenant_condition(scoped)]
                 else:
                     # unscoped = legacy points only (no tenant_id), never cross-tenant
                     points = store.client.count(
@@ -706,7 +729,7 @@ def build_inspector_app(config: ServerConfig | None = None) -> FastAPI:
             except Exception as e:  # noqa: BLE001
                 log.warning("overview count failed for tenant=%r: %s", tenant, e)
         return {
-            "tenant": tenant,
+            "tenant": "" if all_tenants else tenant,
             "collection": cfg.collection,
             "points": points,
             "invalidated": invalidated,
@@ -835,7 +858,7 @@ def build_inspector_app(config: ServerConfig | None = None) -> FastAPI:
         principal: Any,
         *,
         new_tenant: bool = False,
-        before_save: Callable[[], None] | None = None,
+        save_with: Callable[[Callable[[], None]], None] | None = None,
     ) -> dict[str, Any]:
         """Issue a service key. The plaintext is returned ONCE (never stored) — the
         caller must copy it now."""
@@ -851,7 +874,7 @@ def build_inspector_app(config: ServerConfig | None = None) -> FastAPI:
         try:
             key_id, plaintext = ks.issue(
                 body.tenant.strip(), body.scopes, label=body.label,
-                new_tenant=new_tenant, before_save=before_save,
+                new_tenant=new_tenant, save_with=save_with,
             )
         except TenantHasKeysError as e:
             raise HTTPException(status_code=409, detail=str(e)) from e
@@ -953,6 +976,8 @@ def build_inspector_app(config: ServerConfig | None = None) -> FastAPI:
         tenant: str,
         body: dict[str, Any],
         principal: Any,
+        *,
+        after_save: Callable[[], None] | None = None,
     ) -> dict[str, Any]:
         """Set a tenant's quota (partial update). A field PRESENT in the body is
         applied (``null`` clears it); an ABSENT field is left unchanged."""
@@ -970,7 +995,7 @@ def build_inspector_app(config: ServerConfig | None = None) -> FastAPI:
             )
         kw = {field: body[field] if field in body else _UNSET for field in fields}
         try:
-            quota = quota_store.set(tenant.strip(), **kw)
+            quota = quota_store.set(tenant.strip(), after_save=after_save, **kw)
         except ValueError as e:
             raise HTTPException(status_code=400, detail=str(e)) from e
         except QuotaStoreError as e:
@@ -1007,12 +1032,12 @@ def build_inspector_app(config: ServerConfig | None = None) -> FastAPI:
         fields = body.model_dump(exclude_unset=True, include={"max_points", "max_rps", "burst"})
         quota = None
 
-        def apply_quota() -> None:
+        def save_with_quota(save_key: Callable[[], None]) -> None:
             nonlocal quota
-            quota = _set_quota(body.tenant, fields, _p)
+            quota = _set_quota(body.tenant, fields, _p, after_save=save_key)
 
         key = _issue_key(
-            body, _p, new_tenant=True, before_save=apply_quota if fields else None,
+            body, _p, new_tenant=True, save_with=save_with_quota if fields else None,
         )
         return {**key, "quota": quota}
 
@@ -1028,9 +1053,11 @@ def build_inspector_app(config: ServerConfig | None = None) -> FastAPI:
     def reembed_compare(body: _ReembedCompare, _p=_admin) -> dict[str, Any]:
         if not body.target.strip():
             raise HTTPException(status_code=400, detail="target must be non-empty")
+        if body.host is not None and not body.host.strip():
+            raise HTTPException(status_code=400, detail="host must be non-empty")
         try:
             target_provider = get_provider(body.provider, **provider_kwargs(
-                body.provider, model=body.model, ollama_host=cfg.ollama_host,
+                body.provider, model=body.model, ollama_host=body.host or cfg.ollama_host,
                 timeout=cfg.embedding_timeout,
             ))
             target = VectorStore(
@@ -1041,7 +1068,7 @@ def build_inspector_app(config: ServerConfig | None = None) -> FastAPI:
                 results = reembed.compare(
                     body.questions, (store, _get_provider()), (target, target_provider),
                 )
-        except ValueError as e:
+        except (ValueError, EmbeddingSpaceError) as e:
             raise HTTPException(status_code=400, detail=str(e)) from e
         return {"results": results}
 
@@ -1052,33 +1079,47 @@ def build_inspector_app(config: ServerConfig | None = None) -> FastAPI:
     @app.post("/api/console/aliases")
     def set_alias(body: _AliasSet, _p=_admin) -> dict[str, Any]:
         alias, collection = body.alias.strip(), body.collection.strip()
+        overrides = {
+            "allow_dimension_change": body.allow_dimension_change,
+            "allow_incomplete": body.allow_incomplete,
+        }
+        details: dict[str, Any] = {"alias": alias, "collection": collection, **overrides}
         try:
-            reembed.switch_alias(store.client, alias, collection)
-        except ValueError as e:
+            reembed.switch_alias(
+                store.client, alias, collection, jobs_path=jobs.path if jobs else None, **overrides,
+            )
+        except (ValueError, reembed.ReembedBusyError) as e:
             _audit_evt(
                 "collection.alias", principal=_p, outcome="error",
-                alias=alias, collection=collection, error=type(e).__name__,
+                error=type(e).__name__, **details,
             )
-            raise HTTPException(status_code=400, detail=str(e)) from e
+            status = 409 if isinstance(e, reembed.ReembedBusyError) else 400
+            raise HTTPException(status_code=status, detail=str(e)) from e
         except Exception as e:  # noqa: BLE001 — audit backend failures
             _audit_evt(
                 "collection.alias", principal=_p, outcome="error",
-                alias=alias, collection=collection, error=type(e).__name__,
+                error=type(e).__name__, **details,
             )
             raise HTTPException(status_code=502, detail="Qdrant alias update failed") from e
-        _audit_evt("collection.alias", principal=_p, alias=alias, collection=collection)
+        _audit_evt("collection.alias", principal=_p, **details)
         return {"alias": alias, "collection": collection}
+
+    def _job_runner() -> JobRunner:
+        if jobs is None:
+            raise HTTPException(
+                status_code=503,
+                detail=jobs_unavailable,
+            )
+        return jobs
 
     @app.get("/api/console/jobs")
     def list_jobs(_p=_admin) -> dict[str, Any]:
-        assert jobs is not None
-        return {"jobs": jobs.list_jobs()}
+        return {"jobs": _job_runner().list_jobs()}
 
     @app.post("/api/console/jobs", status_code=202)
     def start_job(body: _JobCreate, _p=_admin) -> dict[str, Any]:
-        assert jobs is not None
         try:
-            return jobs.start(body.kind, body.options, actor=_key_actor(_p))
+            return _job_runner().start(body.kind, body.options, actor=_key_actor(_p))
         except ValueError as e:
             raise HTTPException(status_code=400, detail=str(e)) from e
         except JobConflictError as e:
@@ -1086,9 +1127,8 @@ def build_inspector_app(config: ServerConfig | None = None) -> FastAPI:
 
     @app.post("/api/console/jobs/{job_id}/cancel", status_code=202)
     def cancel_job(job_id: str, _p=_admin) -> dict[str, Any]:
-        assert jobs is not None
         try:
-            return jobs.cancel(job_id, actor=_key_actor(_p))
+            return _job_runner().cancel(job_id, actor=_key_actor(_p))
         except KeyError as e:
             raise HTTPException(status_code=404, detail="job not found") from e
         except JobConflictError as e:

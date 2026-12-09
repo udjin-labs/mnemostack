@@ -148,13 +148,16 @@ $("#a-refresh").addEventListener("click",()=>loadAudit().catch(e=>{$("#a-status"
 
 // ---- overview ----
 const fmtN=n=>Number(n||0).toLocaleString("en-US");
+let OVERVIEW_SEQ=0;
 async function loadConsoleOverview(){
+  const seq=++OVERVIEW_SEQ;
   $("#o-status").textContent="loading…";
   const q=new URLSearchParams({hours:$("#o-hours").value});const t=$("#o-tenant").value.trim();if(t)q.set("tenant",t);
   let d,live;
-  try{[d,live]=await Promise.all([j("/api/console/overview?"+q),j("/api/overview?tenant="+encodeURIComponent(t))]);}
-  catch(e){$("#o-status").textContent=e.message;return;}
-  $("#o-status").textContent="";$("#o-nohist").hidden=!!d.history;
+  try{[d,live]=await Promise.all([j("/api/console/overview?"+q),j(t?"/api/overview?tenant="+encodeURIComponent(t):"/api/overview?all_tenants=true")]);}
+  catch(e){if(seq===OVERVIEW_SEQ)$("#o-status").textContent=e.message;return;}
+  if(seq!==OVERVIEW_SEQ)return;
+  $("#o-status").textContent=d.history_error?"history unreadable: "+d.history_error:"";$("#o-nohist").hidden=!!d.history||!!d.history_error;
   const tot=d.totals||{};const pct=tot.searches?(100*tot.degraded/tot.searches):0;
   const ms=v=>v==null?"n/a":Math.round(v)+" ms";
   const cards=[
@@ -223,7 +226,7 @@ async function loadJobs(){
     const st=el("td","st-"+job.status,job.status);
     const pr=el("td");if(job.progress!=null){const b=el("div","prog");const f=el("div","fill");f.style.width=Math.round(100*job.progress)+"%";b.appendChild(f);pr.append(b,el("span","muted small"," "+Math.round(100*job.progress)+"%"));}
     const act=el("td");
-    if(job.status==="running"||job.status==="queued")act.appendChild(btn("Cancel",async()=>{
+    if((job.status==="running"||job.status==="queued")&&(job.kind==="sparse_backfill"||job.kind==="reembed"))act.appendChild(btn("Cancel",async()=>{
       try{await j("/api/console/jobs/"+encodeURIComponent(job.id)+"/cancel",{method:"POST",body:"{}"});}catch(e){alert(e.message);}
       loadJobs();}));
     tr.append(el("td","",JOB_NAMES[job.kind]||job.kind),el("td","mono",job.collection),st,pr,el("td","muted",short(job.started_at)),
@@ -269,6 +272,7 @@ $("#re-cmp").addEventListener("click",async()=>{
   const questions=$("#re-qs").value.split("\n").map(x=>x.trim()).filter(Boolean).slice(0,20);
   if(!questions.length){$("#re-err").textContent="enter at least one question";return;}
   const body={questions,target,provider:$("#re-provider").value};if($("#re-model").value.trim())body.model=$("#re-model").value.trim();
+  if($("#re-host").value.trim())body.host=$("#re-host").value.trim();
   out.textContent="searching both collections…";
   try{const d=await j("/api/console/reembed/compare",{method:"POST",body:JSON.stringify(body)});out.textContent="";
     const grid=el("div","cmp");
@@ -293,9 +297,22 @@ $("#re-switch").addEventListener("click",async()=>{
   $("#re-err").textContent="";
   const alias=$("#re-alias").value.trim(),collection=$("#re-to").value.trim();
   if(!alias||!collection){$("#re-err").textContent="enter an alias and a collection";return;}
-  if(!confirm("Point alias "+alias+" at "+collection+"? Services reading through this alias switch immediately."))return;
-  try{await j("/api/console/aliases",{method:"POST",body:JSON.stringify({alias,collection})});await loadAliases();}
-  catch(e){$("#re-err").textContent=e.message;}
+  if(!confirm("Point alias "+alias+" at "+collection+"?\n\nServices reading through "+alias+" switch at once. If "+collection+
+    " was embedded with a different model, pause writes and restart those services with the new embedding settings right after the switch; until then their searches and writes fail."))return;
+  const body={alias,collection};
+  // The server names one blocking check at a time; each override needs its own confirmation.
+  for(let i=0;i<3;i++){
+    try{await j("/api/console/aliases",{method:"POST",body:JSON.stringify(body)});await loadAliases();return;}
+    catch(e){
+      if(/incomplete/i.test(e.message)&&!body.allow_incomplete){
+        if(!confirm(e.message+"\n\nThe re-embed into "+collection+" did not finish or skipped memories, so searches through "+alias+" would silently miss them. Switch anyway?"))return;
+        body.allow_incomplete=true;continue;}
+      if(/dimension/i.test(e.message)&&!body.allow_dimension_change){
+        if(!confirm(e.message+"\n\nThe vector size changes. Every service reading through "+alias+" must be restarted with the new embedding settings. Switch?"))return;
+        body.allow_dimension_change=true;continue;}
+      $("#re-err").textContent=e.message;return;
+    }
+  }
 });
 
 // ---- console helpers ----

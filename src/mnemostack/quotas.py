@@ -19,7 +19,7 @@ import logging
 import math
 import os
 import tempfile
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -294,6 +294,7 @@ class FileQuotaStore:
         max_points: int | None | _Unset = _UNSET,
         max_rps: float | None | _Unset = _UNSET,
         burst: int | None | _Unset = _UNSET,
+        after_save: Callable[[], None] | None = None,
     ) -> TenantQuota:
         """Update a tenant's quota, changing only the fields you pass.
 
@@ -302,6 +303,8 @@ class FileQuotaStore:
         explicit ``None`` to clear a field (make that dimension unlimited). The
         read-modify-write is done under the store lock, so a concurrent ``set`` on
         another field can't clobber it. Returns the resulting quota.
+        If supplied, ``after_save`` runs under the same lock and a failure
+        restores the prior quotas before releasing the lock.
         """
         if not tenant:
             raise ValueError("tenant is required")
@@ -329,8 +332,15 @@ class FileQuotaStore:
                 ),
                 burst=cur.burst if isinstance(burst, _Unset) else burst,
             )
+            previous = quotas.copy() if after_save is not None else None
             quotas[tenant] = quota.to_record()
             self._save(quotas)
+            if after_save is not None and previous is not None:
+                try:
+                    after_save()
+                except BaseException:
+                    self._save(previous)
+                    raise
         return quota
 
     def remove(self, tenant: str) -> bool:

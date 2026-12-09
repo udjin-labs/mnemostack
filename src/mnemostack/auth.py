@@ -40,6 +40,7 @@ log = logging.getLogger(__name__)
 class KeyStoreError(RuntimeError):
     """The key store is unreadable/corrupt — management ops surface this loudly."""
 
+
 #: The full set of scopes. ``admin`` is a superset (see ``Principal.can``).
 SCOPES = frozenset({"read", "write", "admin"})
 
@@ -201,8 +202,9 @@ class FileKeyStore:
 
     def __init__(self, path: str | Path | None = None):
         self.path = Path(path) if path is not None else default_keys_path()
-        self._last_used_attempts: dict[str, float] = {}
         self._last_used_lock = threading.Lock()
+        self.usage_path = self.path.with_name(self.path.name + ".usage.json")
+        self._last_used_attempts: dict[str, float] = {}
 
     # ---- persistence ----
 
@@ -272,11 +274,11 @@ class FileKeyStore:
             log.warning("could not set 0600 permissions on %s: %s", self.path, e)
 
     @contextmanager
-    def _locked(self) -> Iterator[None]:
+    def _locked(self, *, blocking: bool = True) -> Iterator[None]:
         """Advisory exclusive lock around a load-modify-save (POSIX flock).
 
         Serializes concurrent issue()/revoke() so a lost write can't silently
-        drop a just-issued key. Best-effort: a no-op where flock is unavailable.
+        drop a just-issued key.
         """
         try:
             self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -286,7 +288,9 @@ class FileKeyStore:
             ) from e
         try:
             import fcntl
-        except ImportError:  # pragma: no cover - non-POSIX
+        except ImportError:  # non-POSIX
+            if not blocking:
+                raise BlockingIOError("key usage lock unavailable") from None
             yield
             return
         lock_path = self.path.with_suffix(self.path.suffix + ".lock")
@@ -295,7 +299,7 @@ class FileKeyStore:
         except OSError as e:
             raise KeyStoreError(f"cannot open key store lock {lock_path}: {e}") from e
         try:
-            fcntl.flock(fd, fcntl.LOCK_EX)
+            fcntl.flock(fd, fcntl.LOCK_EX | (0 if blocking else fcntl.LOCK_NB))
             yield
         finally:
             try:
@@ -341,7 +345,8 @@ class FileKeyStore:
                 except (ValueError, TypeError):
                     return None
                 rec_id = rec.get("id")
-                self._record_last_used(h)
+                if isinstance(rec_id, str) and rec_id:
+                    self._record_last_used(rec_id)
                 return Principal(
                     tenant=tenant,
                     scopes=scopes,
@@ -349,38 +354,64 @@ class FileKeyStore:
                 )
         return None
 
-    def _record_last_used(self, key_hash: str) -> None:
-        with self._last_used_lock:
+    def _load_usage(self) -> dict[str, str]:
+        try:
+            with self.usage_path.open(encoding="utf-8") as f:
+                data = json.load(f)
+        except (OSError, ValueError):
+            return {}
+        if not isinstance(data, dict):
+            return {}
+        return {key: value for key, value in data.items() if isinstance(value, str)}
+
+    def _save_usage(self, usage: dict[str, str]) -> None:
+        fd, name = tempfile.mkstemp(
+            dir=self.usage_path.parent, prefix=self.usage_path.name + ".", suffix=".tmp",
+        )
+        tmp = Path(name)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(usage, f)
+            os.replace(tmp, self.usage_path)
+        finally:
+            tmp.unlink(missing_ok=True)
+
+    def _record_last_used(self, key_id: str) -> None:
+        if not self._last_used_lock.acquire(blocking=False):
+            return
+        try:
             now = monotonic()
-            if now - self._last_used_attempts.get(key_hash, -float("inf")) < 60:
+            if now - self._last_used_attempts.get(key_id, -float("inf")) < 60:
                 return
             self._last_used_attempts = {
                 key: when for key, when in self._last_used_attempts.items() if now - when < 60
             }
-            self._last_used_attempts[key_hash] = now
-        try:
-            with self._locked():
-                records = self._load()
-                for record in records:
-                    if record.get("hash") == key_hash:
-                        used_at = datetime.now(timezone.utc)
-                        previous = record.get("last_used_at")
-                        if isinstance(previous, str):
-                            try:
-                                elapsed = (used_at - datetime.fromisoformat(previous)).total_seconds()
-                            except (ValueError, TypeError):
-                                pass
-                            else:
-                                if 0 <= elapsed < 60:
-                                    with self._last_used_lock:
-                                        if self._last_used_attempts.get(key_hash) == now:
-                                            self._last_used_attempts[key_hash] = now - elapsed
-                                    break
-                        record["last_used_at"] = used_at.isoformat()
-                        self._save(records)
-                        break
-        except Exception:  # noqa: BLE001 — usage tracking must never deny a verified key
-            log.exception("could not record key usage in %s", self.path)
+            with self._locked(blocking=False):
+                self._last_used_attempts[key_id] = now
+                usage = self._load_usage()
+                used_at = datetime.now(timezone.utc)
+                previous = usage.get(key_id)
+                if previous is not None:
+                    try:
+                        elapsed = (used_at - datetime.fromisoformat(previous)).total_seconds()
+                    except (ValueError, TypeError):
+                        pass
+                    else:
+                        if 0 <= elapsed < 60:
+                            self._last_used_attempts[key_id] = now - elapsed
+                            return
+                active_ids = {r["id"] for r in self._load() if isinstance(r.get("id"), str)}
+                if key_id not in active_ids:
+                    return
+                usage = {key: value for key, value in usage.items() if key in active_ids}
+                usage[key_id] = used_at.isoformat()
+                self._save_usage(usage)
+        except BlockingIOError:
+            pass
+        except Exception as e:  # noqa: BLE001 — usage tracking must never deny a verified key
+            log.warning("could not record key usage in %s: %s", self.usage_path, e)
+        finally:
+            self._last_used_lock.release()
 
     # ---- management ----
 
@@ -392,6 +423,7 @@ class FileKeyStore:
         *,
         new_tenant: bool = False,
         before_save: Callable[[], None] | None = None,
+        save_with: Callable[[Callable[[], None]], None] | None = None,
     ) -> tuple[str, str]:
         """Create a key for a tenant. Returns (key_id, plaintext_key).
 
@@ -427,7 +459,10 @@ class FileKeyStore:
             )
             if before_save is not None:
                 before_save()
-            self._save(records)
+            if save_with is None:
+                self._save(records)
+            else:
+                save_with(lambda: self._save(records))
         return key_id, key
 
     def revoke(self, key_id: str) -> bool:
@@ -525,6 +560,7 @@ class FileKeyStore:
         (a non-string tenant, a scopes list with non-strings) can't crash the CLI
         formatter — the record still lists by id so an operator can revoke it.
         """
+        usage = self._load_usage()
         out: list[dict[str, Any]] = []
         for r in sorted(self._load(), key=lambda r: str(r.get("created_at", ""))):
             scopes = r.get("scopes")
@@ -535,7 +571,7 @@ class FileKeyStore:
                     "scopes": [str(s) for s in scopes] if isinstance(scopes, list) else [],
                     "label": str(r.get("label", "")),
                     "created_at": str(r.get("created_at", "")),
-                    "last_used_at": (
+                    "last_used_at": usage.get(str(r.get("id", ""))) or (
                         r["last_used_at"] if isinstance(r.get("last_used_at"), str) else None
                     ),
                 }

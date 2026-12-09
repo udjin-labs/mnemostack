@@ -50,6 +50,7 @@ def _mini_store() -> VectorStore:
 def _admin_client(monkeypatch, tmp_path):
     """Inspector under --auth with real key/quota stores.
     Returns (client, admin_key, admin_id, read_key)."""
+    monkeypatch.setenv("MNEMOSTACK_JOBS_FILE", str(tmp_path / "jobs.sqlite"))
     store = _mini_store()
     monkeypatch.setattr(insp, "VectorStore", lambda **_: store)
     monkeypatch.setattr(insp, "_make_probe_client", lambda *a, **k: store.client)

@@ -57,6 +57,14 @@ def _warn(exc: sqlite3.Error | OSError) -> None:
     log.warning("Hourly stats unavailable: %s", exc)
 
 
+def _make_stats_directory(path: Path) -> None:
+    try:
+        path.mkdir(mode=0o750, exist_ok=True)
+    except FileNotFoundError:
+        _make_stats_directory(path.parent)
+        path.mkdir(mode=0o750, exist_ok=True)
+
+
 def _enable_wal(db: sqlite3.Connection) -> None:
     # On a new file, concurrent attempts to switch journal modes can return
     # SQLITE_BUSY immediately, even with a busy handler installed.
@@ -113,6 +121,14 @@ class HourlyStats:
         hour = _hour(now)
         scope = tenant or ""
         try:
+            _make_stats_directory(path.parent)
+            try:
+                fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o640)
+            except FileExistsError:
+                pass
+            else:
+                # SQLite bases WAL and shared-memory file permissions on the database.
+                os.close(fd)
             with closing(sqlite3.connect(path, timeout=2)) as db:
                 _enable_wal(db)
                 with db:
@@ -147,7 +163,7 @@ class HourlyStats:
                         db.execute("DELETE FROM hourly WHERE hour < ?", (cutoff,))
                         db.execute("DELETE FROM latency WHERE hour < ?", (cutoff,))
                         db.execute("DELETE FROM degraded_tags WHERE hour < ?", (cutoff,))
-        except sqlite3.Error as exc:
+        except (sqlite3.Error, OSError) as exc:
             _warn(exc)
 
     def read_series(self, tenant: str | None, hours: int) -> list[dict[str, Any]]:
@@ -165,8 +181,12 @@ class HourlyStats:
             "embedded_chars": 0,
         }
         path = self.path
+        if path is None:
+            return summary
         try:
-            if path is None or not path.exists():
+            try:
+                path.stat()
+            except FileNotFoundError:
                 return summary
             now = _now()
             start = now - timedelta(hours=hours - 1)
@@ -195,6 +215,7 @@ class HourlyStats:
                     ).fetchall()
         except (sqlite3.Error, OSError) as exc:
             _warn(exc)
+            summary["history_error"] = str(exc)
             return summary
 
         by_hour = {hour: (searches, degraded) for hour, searches, degraded, _ in rows}

@@ -1911,6 +1911,7 @@ def build_app(config: ServerConfig | None = None) -> FastAPI:
         retry_on_weak: bool | None = None,
         *,
         record_learning: bool = True,
+        record_stats: bool = True,
         use_reranker: bool = True,
     ):
         started = time.perf_counter()
@@ -1924,68 +1925,76 @@ def build_app(config: ServerConfig | None = None) -> FastAPI:
         arm_limits: dict[str, Any] = {}
         if cfg.arm_depth is not None:
             arm_limits.update(vector_limit=cfg.arm_depth, bm25_limit=cfg.arm_depth)
-        results = recall_flow(
-            recaller,
-            query,
-            limit,
-            pipeline=pipeline if full_pipeline else None,
-            reranker=active_reranker,
-            filters=filters,
-            trace=trace,
-            # Per-request budget wins; unset falls back to the server-wide
-            # default so operators can cap every client uniformly.
-            token_budget=token_budget if token_budget is not None else cfg.token_budget,
-            include_invalidated=include_invalidated,
-            as_of=as_of,
-            tenant=tenant,
-            **arm_limits,
-        )
-        # Asymmetric on purpose: the request can only opt OUT. The client
-        # pays nothing for this, while the SERVER pays for the LLM call
-        # and the second retrieval round — so switching it on is the
-        # operator's decision, exactly like the other spend knobs, and a
-        # caller who does not want it can still decline.
-        #
-        # /answer passes False: its generator already runs inference and
-        # expansion retries of its own over a fresh sub-recall, so a
-        # paraphrase round in front of that is a second bill for the same
-        # idea — and AnswerRequest has no field with which to decline it.
-        if cfg.retry_on_weak and retry_on_weak is not False:
-            # Ask the same question in other words. Every scoping keyword
-            # goes through unchanged — a retry that widened the scope
-            # would be a tenant leak wearing a feature's clothes — and the
-            # policy is bounded to one extra round, so a query that fails
-            # twice costs a known amount rather than an escalating one.
-            results, retried = retry_weak_recall(
+        try:
+            results = recall_flow(
                 recaller,
                 query,
                 limit,
-                llm=llm,
-                results=results,
-                below=cfg.retry_weak_below,
                 pipeline=pipeline if full_pipeline else None,
                 reranker=active_reranker,
                 filters=filters,
                 trace=trace,
+                # Per-request budget wins; unset falls back to the server-wide
+                # default so operators can cap every client uniformly.
                 token_budget=token_budget if token_budget is not None else cfg.token_budget,
                 include_invalidated=include_invalidated,
                 as_of=as_of,
                 tenant=tenant,
                 **arm_limits,
             )
-            if retried:
-                # Labelled with the tenant: this is the only server counter
-                # that marks a request which actually paid for a paraphrase
-                # and a second retrieval, and `tenant.requests` cannot
-                # recover the attribution because it counts healthy recalls
-                # and per-request opt-outs alike. Without the label an
-                # operator can see the retry spend but not whose it is —
-                # while the feature is documented as per-tenant visible.
-                if tenant is not None:
-                    counter("mnemostack.server.recall_retried", 1, labels={"tenant": tenant})
-                else:
-                    counter("mnemostack.server.recall_retried", 1)
-        if record_learning and rollup.path is not None:
+            # Asymmetric on purpose: the request can only opt OUT. The client
+            # pays nothing for this, while the SERVER pays for the LLM call
+            # and the second retrieval round — so switching it on is the
+            # operator's decision, exactly like the other spend knobs, and a
+            # caller who does not want it can still decline.
+            #
+            # /answer passes False: its generator already runs inference and
+            # expansion retries of its own over a fresh sub-recall, so a
+            # paraphrase round in front of that is a second bill for the same
+            # idea — and AnswerRequest has no field with which to decline it.
+            if cfg.retry_on_weak and retry_on_weak is not False:
+                # Ask the same question in other words. Every scoping keyword
+                # goes through unchanged — a retry that widened the scope
+                # would be a tenant leak wearing a feature's clothes — and the
+                # policy is bounded to one extra round, so a query that fails
+                # twice costs a known amount rather than an escalating one.
+                results, retried = retry_weak_recall(
+                    recaller,
+                    query,
+                    limit,
+                    llm=llm,
+                    results=results,
+                    below=cfg.retry_weak_below,
+                    pipeline=pipeline if full_pipeline else None,
+                    reranker=active_reranker,
+                    filters=filters,
+                    trace=trace,
+                    token_budget=token_budget if token_budget is not None else cfg.token_budget,
+                    include_invalidated=include_invalidated,
+                    as_of=as_of,
+                    tenant=tenant,
+                    **arm_limits,
+                )
+                if retried:
+                    # Labelled with the tenant: this is the only server counter
+                    # that marks a request which actually paid for a paraphrase
+                    # and a second retrieval, and `tenant.requests` cannot
+                    # recover the attribution because it counts healthy recalls
+                    # and per-request opt-outs alike. Without the label an
+                    # operator can see the retry spend but not whose it is —
+                    # while the feature is documented as per-tenant visible.
+                    if tenant is not None:
+                        counter("mnemostack.server.recall_retried", 1, labels={"tenant": tenant})
+                    else:
+                        counter("mnemostack.server.recall_retried", 1)
+        except CrossTenantRecallError:
+            raise
+        except Exception as exc:
+            client_error = isinstance(exc, HTTPException) and 400 <= exc.status_code < 500
+            if not client_error and record_stats and rollup.path is not None:
+                rollup.record_recall(tenant, (time.perf_counter() - started) * 1000, ["recall:error"])
+            raise
+        if record_stats and rollup.path is not None:
             rollup.record_recall(
                 tenant, (time.perf_counter() - started) * 1000,
                 set(trace.degraded).difference(trace.notes),
@@ -2019,6 +2028,7 @@ def build_app(config: ServerConfig | None = None) -> FastAPI:
         retry_on_weak: bool | None = None,
         *,
         record_learning: bool = True,
+        record_stats: bool = True,
         use_reranker: bool = True,
     ):
         """Offload the blocking recall stack to a worker thread.
@@ -2040,6 +2050,7 @@ def build_app(config: ServerConfig | None = None) -> FastAPI:
             record,
             retry_on_weak,
             record_learning=record_learning,
+            record_stats=record_stats,
             use_reranker=use_reranker,
         )
 
@@ -2166,6 +2177,7 @@ def build_app(config: ServerConfig | None = None) -> FastAPI:
         tenant: str | None,
         *,
         record: bool = True,
+        record_stats: bool = True,
         use_reranker: bool = True,
     ) -> RecallResponse:
         try:
@@ -2181,6 +2193,7 @@ def build_app(config: ServerConfig | None = None) -> FastAPI:
                 record,
                 req.retry_on_weak,
                 record_learning=record,
+                record_stats=record_stats,
                 use_reranker=use_reranker,
             )
         except CrossTenantRecallError as exc:
@@ -2234,7 +2247,7 @@ def build_app(config: ServerConfig | None = None) -> FastAPI:
         return await _answer(req, _tenant_of(principal))
 
     async def _answer(
-        req: AnswerRequest, tenant: str | None, *, record: bool = True
+        req: AnswerRequest, tenant: str | None, *, record: bool = True, record_stats: bool = True
     ) -> AnswerResponse:
         if answer_gen is None:
             # Count the outage: this returns before AnswerGenerator.generate()
@@ -2263,6 +2276,7 @@ def build_app(config: ServerConfig | None = None) -> FastAPI:
                 # And no weak-recall retry: the generator has its own.
                 False,
                 record_learning=record,
+                record_stats=record_stats,
             )
             # recall_filters keeps the answer generator's retry sub-recalls
             # inside the same filtered scope; the validity view AND the tenant
