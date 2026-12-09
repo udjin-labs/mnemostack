@@ -35,6 +35,7 @@ import logging
 import math
 import os
 import threading
+from collections.abc import Callable
 from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Annotated, Any, cast
@@ -67,6 +68,7 @@ from mnemostack.embeddings.roles import (
     embed_query_via,
 )
 from mnemostack.ingest import coerce_point_ids, validate_remote_ids
+from mnemostack.jobs import JobConflictError, JobRunner, default_jobs_path
 from mnemostack.recall.filters import validate_filters
 from mnemostack.server import (
     AnswerRequest,
@@ -178,6 +180,17 @@ class _KeyCreate(BaseModel):
     label: str = Field("", max_length=200)
 
 
+class _TenantCreate(_KeyCreate):
+    max_points: Any = None
+    max_rps: Any = None
+    burst: Any = None
+
+
+class _JobCreate(BaseModel):
+    kind: str
+    options: dict[str, Any] = Field(default_factory=dict)
+
+
 class _ConsoleQuery(BaseModel):
     query: str = Field(..., min_length=1)
     tenant: str | None = Field(None, min_length=1)
@@ -216,6 +229,10 @@ def build_inspector_app(config: ServerConfig | None = None) -> FastAPI:
         # hides the Keys panel (quotas remain manageable either way).
         key_store = make_key_store(cfg.keys_file)
         quota_store = FileQuotaStore(cfg.quotas_file)
+    jobs = (
+        JobRunner(default_jobs_path(), collection=cfg.collection, qdrant=cfg.qdrant_url)
+        if cfg.auth_enabled else None
+    )
     keys_manageable = all(
         hasattr(key_store, m) for m in ("issue", "revoke_guarded", "list_keys")
     )
@@ -288,6 +305,11 @@ def build_inspector_app(config: ServerConfig | None = None) -> FastAPI:
             return authorization[7:].strip()
         return None
 
+    def _key_actor(principal: Any) -> str:
+        if getattr(principal, "key_id", None):
+            return f"key:{principal.key_id}"
+        return f"key:?(tenant={principal.tenant})"
+
     def _audit_evt(
         action: str,
         *,
@@ -303,14 +325,7 @@ def build_inspector_app(config: ServerConfig | None = None) -> FastAPI:
         from mnemostack.audit import audit_log_from_env
 
         if actor is None:
-            if principal is not None and getattr(principal, "key_id", None):
-                actor = f"key:{principal.key_id}"
-            elif principal is not None:
-                # A backend whose records carry no id (e.g. a bare OpenBao
-                # record) — attribute to the key's tenant, the next-best handle.
-                actor = f"key:?(tenant={principal.tenant})"
-            else:
-                actor = "anonymous"
+            actor = _key_actor(principal) if principal is not None else "anonymous"
         audit_log_from_env().record(
             action,
             tenant=tenant,
@@ -334,7 +349,7 @@ def build_inspector_app(config: ServerConfig | None = None) -> FastAPI:
                 if manage:
                     raise HTTPException(
                         status_code=403,
-                        detail="key/quota management requires `mnemostack inspect --auth`",
+                        detail="console management requires `mnemostack inspect --auth`",
                     )
                 return None  # read-only browse is open without --auth (legacy)
             key = _extract_key(authorization, x_api_key)
@@ -798,11 +813,16 @@ def build_inspector_app(config: ServerConfig | None = None) -> FastAPI:
         except KeyStoreError as e:
             raise HTTPException(status_code=503, detail=f"key store unreadable: {e}") from e
 
-    @app.post("/api/keys", status_code=201)
-    def create_key(body: _KeyCreate, _p=_admin) -> dict[str, Any]:
+    def _issue_key(
+        body: _KeyCreate,
+        principal: Any,
+        *,
+        new_tenant: bool = False,
+        before_save: Callable[[], None] | None = None,
+    ) -> dict[str, Any]:
         """Issue a service key. The plaintext is returned ONCE (never stored) — the
         caller must copy it now."""
-        from mnemostack.auth import SCOPES, KeyStoreError
+        from mnemostack.auth import SCOPES, KeyStoreError, TenantHasKeysError
 
         ks = _require_manageable_keys()
         bad = [s for s in body.scopes if s not in SCOPES]
@@ -813,14 +833,17 @@ def build_inspector_app(config: ServerConfig | None = None) -> FastAPI:
             )
         try:
             key_id, plaintext = ks.issue(
-                body.tenant.strip(), body.scopes, label=body.label
+                body.tenant.strip(), body.scopes, label=body.label,
+                new_tenant=new_tenant, before_save=before_save,
             )
+        except TenantHasKeysError as e:
+            raise HTTPException(status_code=409, detail=str(e)) from e
         except ValueError as e:  # bad tenant/scope input → client error
             raise HTTPException(status_code=400, detail=str(e)) from e
         except KeyStoreError as e:  # unreadable/corrupt store → server error (like the rest)
             _audit_evt(
                 "keys.issue",
-                principal=_p,
+                principal=principal,
                 tenant=body.tenant.strip(),
                 outcome="error",
                 error=str(e),
@@ -829,7 +852,7 @@ def build_inspector_app(config: ServerConfig | None = None) -> FastAPI:
         # key_id only — never the plaintext or its hash (audit module contract).
         _audit_evt(
             "keys.issue",
-            principal=_p,
+            principal=principal,
             tenant=body.tenant.strip(),
             key_id=key_id,
             scopes=body.scopes,
@@ -837,6 +860,10 @@ def build_inspector_app(config: ServerConfig | None = None) -> FastAPI:
         )
         return {"id": key_id, "key": plaintext, "tenant": body.tenant.strip(),
                 "scopes": body.scopes, "label": body.label}
+
+    @app.post("/api/keys", status_code=201)
+    def create_key(body: _KeyCreate, _p=_admin) -> dict[str, Any]:
+        return _issue_key(body, _p)
 
     @app.delete("/api/keys/{key_id}")
     def revoke_key(key_id: str, _p=_admin) -> dict[str, Any]:
@@ -905,11 +932,10 @@ def build_inspector_app(config: ServerConfig | None = None) -> FastAPI:
         except QuotaStoreError as e:
             raise HTTPException(status_code=503, detail=f"quota store unreadable: {e}") from e
 
-    @app.put("/api/quotas/{tenant:path}")
-    def set_quota(
+    def _set_quota(
         tenant: str,
-        body: dict[str, Any] = Body(default_factory=dict),  # noqa: B008 — FastAPI DI
-        _p=_admin,
+        body: dict[str, Any],
+        principal: Any,
     ) -> dict[str, Any]:
         """Set a tenant's quota (partial update). A field PRESENT in the body is
         applied (``null`` clears it); an ABSENT field is left unchanged."""
@@ -932,13 +958,13 @@ def build_inspector_app(config: ServerConfig | None = None) -> FastAPI:
             raise HTTPException(status_code=400, detail=str(e)) from e
         except QuotaStoreError as e:
             _audit_evt(
-                "quota.set", principal=_p, tenant=tenant.strip(), outcome="error", error=str(e)
+                "quota.set", principal=principal, tenant=tenant.strip(), outcome="error", error=str(e)
             )
             raise HTTPException(status_code=503, detail=f"quota store error: {e}") from e
         # The RESULTING quota (partial update), so the trail shows what now applies.
         _audit_evt(
             "quota.set",
-            principal=_p,
+            principal=principal,
             tenant=tenant.strip(),
             max_points=quota.max_points,
             max_rps=quota.max_rps,
@@ -950,6 +976,53 @@ def build_inspector_app(config: ServerConfig | None = None) -> FastAPI:
             "max_rps": quota.max_rps,
             "burst": quota.effective_burst(),
         }
+
+    @app.put("/api/quotas/{tenant:path}")
+    def set_quota(
+        tenant: str,
+        body: dict[str, Any] = Body(default_factory=dict),  # noqa: B008 — FastAPI DI
+        _p=_admin,
+    ) -> dict[str, Any]:
+        return _set_quota(tenant, body, _p)
+
+    @app.post("/api/console/tenants", status_code=201)
+    def create_tenant(body: _TenantCreate, _p=_admin) -> dict[str, Any]:
+        fields = body.model_dump(exclude_unset=True, include={"max_points", "max_rps", "burst"})
+        quota = None
+
+        def apply_quota() -> None:
+            nonlocal quota
+            quota = _set_quota(body.tenant, fields, _p)
+
+        key = _issue_key(
+            body, _p, new_tenant=True, before_save=apply_quota if fields else None,
+        )
+        return {**key, "quota": quota}
+
+    @app.get("/api/console/jobs")
+    def list_jobs(_p=_admin) -> dict[str, Any]:
+        assert jobs is not None
+        return {"jobs": jobs.list_jobs()}
+
+    @app.post("/api/console/jobs", status_code=202)
+    def start_job(body: _JobCreate, _p=_admin) -> dict[str, Any]:
+        assert jobs is not None
+        try:
+            return jobs.start(body.kind, body.options, actor=_key_actor(_p))
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e)) from e
+        except JobConflictError as e:
+            raise HTTPException(status_code=409, detail=str(e)) from e
+
+    @app.post("/api/console/jobs/{job_id}/cancel", status_code=202)
+    def cancel_job(job_id: str, _p=_admin) -> dict[str, Any]:
+        assert jobs is not None
+        try:
+            return jobs.cancel(job_id, actor=_key_actor(_p))
+        except KeyError as e:
+            raise HTTPException(status_code=404, detail="job not found") from e
+        except JobConflictError as e:
+            raise HTTPException(status_code=409, detail=str(e)) from e
 
     @app.delete("/api/quotas/{tenant:path}")
     def remove_quota(tenant: str, _p=_admin) -> dict[str, Any]:

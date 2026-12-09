@@ -1669,6 +1669,34 @@ def cmd_quota_rm(args: argparse.Namespace) -> int:
     return 1
 
 
+class CollectionMissingError(RuntimeError):
+    """A maintenance command requires an existing collection."""
+
+
+def _maintenance_store(collection: str, qdrant: str, **kwargs: Any) -> VectorStore:
+    store = VectorStore(collection=collection, dimension=1, host=qdrant, **kwargs)
+    if not store.collection_exists():
+        raise CollectionMissingError(f"collection '{collection}' does not exist")
+    return store
+
+
+def ensure_text_indexes(collection: str, qdrant: str, fields: list[str]) -> None:
+    store = _maintenance_store(collection, qdrant)
+    for field in fields:
+        store.ensure_text_index(field, scoring=True)
+
+
+def ensure_payload_index(collection: str, qdrant: str, field: str, schema: str) -> str:
+    return _maintenance_store(collection, qdrant).ensure_payload_index(field, schema)
+
+
+def prepare_sparse_backfill(collection: str, qdrant: str) -> VectorStore:
+    store = _maintenance_store(collection, qdrant, sparse_text=True, text_key=_payload_schema()[0])
+    # Only validate the sparse space. The dense dimension is a placeholder.
+    store.ensure_sparse_space(require_backfilled=False)
+    return store
+
+
 def cmd_text_index(args: argparse.Namespace) -> int:
     """Create the full-text payload index the configured text-search mode needs.
 
@@ -1678,13 +1706,11 @@ def cmd_text_index(args: argparse.Namespace) -> int:
     gate_fields = _lexical_gate_fields()
     details = {"collection": args.collection, "fields": gate_fields, "schema": "text"}
     try:
-        store = VectorStore(collection=args.collection, dimension=1, host=args.qdrant)
-        if not store.collection_exists():
-            _audit("collection.text_index", outcome="error", reason="collection_absent", **details)
-            print(f"error: collection '{args.collection}' does not exist", file=sys.stderr)
-            return 1
-        for gate_field in gate_fields:
-            store.ensure_text_index(gate_field, scoring=True)
+        ensure_text_indexes(args.collection, args.qdrant, gate_fields)
+    except CollectionMissingError as e:
+        _audit("collection.text_index", outcome="error", reason="collection_absent", **details)
+        print(f"error: {e}", file=sys.stderr)
+        return 1
     except Exception as e:  # noqa: BLE001
         _audit("collection.text_index", outcome="error", error=type(e).__name__, **details)
         print(f"error: cannot create text index: {e}", file=sys.stderr)
@@ -1732,13 +1758,8 @@ def cmd_payload_index(args: argparse.Namespace) -> int:
         # Construction inside the boundary too: an invalid --qdrant URL
         # raises from the client constructor and must be a CLI error, not a
         # traceback.
-        store = VectorStore(collection=args.collection, dimension=1, host=args.qdrant)
-        if not store.collection_exists():
-            if args.field is not None:
-                _audit("collection.payload_index", outcome="error", reason="collection_absent", **details)
-            print(f"error: collection '{args.collection}' does not exist", file=sys.stderr)
-            return 1
         if args.field is None:
+            store = _maintenance_store(args.collection, args.qdrant)
             indexes = store.payload_indexes()
             if indexes:
                 for name in sorted(indexes):
@@ -1750,7 +1771,12 @@ def cmd_payload_index(args: argparse.Namespace) -> int:
                     "recall without an index scans payloads)"
                 )
             return 0
-        result = store.ensure_payload_index(args.field, args.schema)
+        result = ensure_payload_index(args.collection, args.qdrant, args.field, args.schema)
+    except CollectionMissingError as e:
+        if args.field is not None:
+            _audit("collection.payload_index", outcome="error", reason="collection_absent", **details)
+        print(f"error: {e}", file=sys.stderr)
+        return 1
     except PayloadIndexConflictError as e:
         # The deliberate refusal (usage error) — NOT a backend failure: any
         # other ValueError here can be a genuine server error (auth,
@@ -1835,24 +1861,13 @@ def cmd_sparse_backfill(args: argparse.Namespace) -> int:
     already-populated collection: nothing is re-embedded — only the named
     sparse vector is updated, batch by batch.
     """
-    text_key = _payload_schema()[0]
     details = {"collection": args.collection}
     try:
-        store = VectorStore(
-            collection=args.collection,
-            dimension=1,
-            host=args.qdrant,
-            sparse_text=True,
-            text_key=text_key,
-        )
-        if not store.collection_exists():
-            _audit("collection.sparse_backfill", outcome="error", reason="collection_absent", **details)
-            print(f"error: collection '{args.collection}' does not exist", file=sys.stderr)
-            return 1
-        # Sparse-only ensure: this command runs with a placeholder dense
-        # dimension, so it must never trip the dense-dimension validation.
-        # The backfill-needed refusal is exactly what we're here to resolve.
-        store.ensure_sparse_space(require_backfilled=False)
+        store = prepare_sparse_backfill(args.collection, args.qdrant)
+    except CollectionMissingError as e:
+        _audit("collection.sparse_backfill", outcome="error", reason="collection_absent", **details)
+        print(f"error: {e}", file=sys.stderr)
+        return 1
     except Exception as e:  # noqa: BLE001
         _audit(
             "collection.sparse_backfill",

@@ -25,11 +25,13 @@ import logging
 import os
 import secrets
 import tempfile
-from collections.abc import Iterator
+import threading
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
+from time import monotonic
 from typing import Any, Protocol
 
 log = logging.getLogger(__name__)
@@ -182,10 +184,14 @@ def make_key_store(keys_file: str | Path | None = None) -> KeyStore:
     )
 
 
+class TenantHasKeysError(ValueError):
+    """The tenant already has a service key."""
+
+
 class FileKeyStore:
     """A KeyStore backed by a JSON file of hashed key records.
 
-    Record shape: ``{id, hash, tenant, scopes, label, created_at}``. The ``id``
+    Record shape: ``{id, hash, tenant, scopes, label, created_at, last_used_at}``. The ``id``
     is a public, non-secret handle for listing/revoking; ``hash`` is the SHA-256
     of the plaintext key. Reads reload the file so revocations take effect
     on the next lookup; writes are atomic (temp + replace).
@@ -195,6 +201,8 @@ class FileKeyStore:
 
     def __init__(self, path: str | Path | None = None):
         self.path = Path(path) if path is not None else default_keys_path()
+        self._last_used_attempts: dict[str, float] = {}
+        self._last_used_lock = threading.Lock()
 
     # ---- persistence ----
 
@@ -333,6 +341,7 @@ class FileKeyStore:
                 except (ValueError, TypeError):
                     return None
                 rec_id = rec.get("id")
+                self._record_last_used(h)
                 return Principal(
                     tenant=tenant,
                     scopes=scopes,
@@ -340,15 +349,57 @@ class FileKeyStore:
                 )
         return None
 
+    def _record_last_used(self, key_hash: str) -> None:
+        with self._last_used_lock:
+            now = monotonic()
+            if now - self._last_used_attempts.get(key_hash, -float("inf")) < 60:
+                return
+            self._last_used_attempts = {
+                key: when for key, when in self._last_used_attempts.items() if now - when < 60
+            }
+            self._last_used_attempts[key_hash] = now
+        try:
+            with self._locked():
+                records = self._load()
+                for record in records:
+                    if record.get("hash") == key_hash:
+                        used_at = datetime.now(timezone.utc)
+                        previous = record.get("last_used_at")
+                        if isinstance(previous, str):
+                            try:
+                                elapsed = (used_at - datetime.fromisoformat(previous)).total_seconds()
+                            except (ValueError, TypeError):
+                                pass
+                            else:
+                                if 0 <= elapsed < 60:
+                                    with self._last_used_lock:
+                                        if self._last_used_attempts.get(key_hash) == now:
+                                            self._last_used_attempts[key_hash] = now - elapsed
+                                    break
+                        record["last_used_at"] = used_at.isoformat()
+                        self._save(records)
+                        break
+        except Exception:  # noqa: BLE001 — usage tracking must never deny a verified key
+            log.exception("could not record key usage in %s", self.path)
+
     # ---- management ----
 
     def issue(
-        self, tenant: str, scopes: list[str] | str, label: str = ""
+        self,
+        tenant: str,
+        scopes: list[str] | str,
+        label: str = "",
+        *,
+        new_tenant: bool = False,
+        before_save: Callable[[], None] | None = None,
     ) -> tuple[str, str]:
         """Create a key for a tenant. Returns (key_id, plaintext_key).
 
         The plaintext is returned ONCE and never stored — only its hash is
         persisted. Show it to the operator immediately; it can't be recovered.
+
+        New-tenant provisioning checks for existing keys under the write lock
+        and lets the caller apply a quota before the new credential becomes usable.
         """
         if not isinstance(tenant, str) or not tenant.strip():
             raise ValueError("tenant is required (a blank tenant is not a tenant)")
@@ -356,6 +407,8 @@ class FileKeyStore:
         key = _KEY_PREFIX + secrets.token_urlsafe(24)
         with self._locked():
             records = self._load()
+            if new_tenant and any(r.get("tenant") == tenant for r in records):
+                raise TenantHasKeysError("tenant already has keys")
             # Guarantee a unique public id so revoke() can never remove a second,
             # unrelated key (possibly another tenant's) that shares an id.
             existing = {r.get("id") for r in records}
@@ -372,6 +425,8 @@ class FileKeyStore:
                     "created_at": datetime.now(timezone.utc).isoformat(),
                 }
             )
+            if before_save is not None:
+                before_save()
             self._save(records)
         return key_id, key
 
@@ -480,6 +535,9 @@ class FileKeyStore:
                     "scopes": [str(s) for s in scopes] if isinstance(scopes, list) else [],
                     "label": str(r.get("label", "")),
                     "created_at": str(r.get("created_at", "")),
+                    "last_used_at": (
+                        r["last_used_at"] if isinstance(r.get("last_used_at"), str) else None
+                    ),
                 }
             )
         return out

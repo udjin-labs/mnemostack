@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
+from threading import Event
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
@@ -15,7 +16,7 @@ from test_inspector import _FakeProvider, _seeded_store  # noqa: E402
 
 import mnemostack.inspector as inspector  # noqa: E402
 import mnemostack.server as server  # noqa: E402
-from mnemostack import cli  # noqa: E402
+from mnemostack import cli, jobs  # noqa: E402
 from mnemostack.auth import FileKeyStore  # noqa: E402
 from mnemostack.stats import HourlyStats  # noqa: E402
 
@@ -75,6 +76,96 @@ def test_inspect_cli_disables_llm_reranker(console, monkeypatch, tmp_path):
     assert get_llm.call_args.args == ("none",)
     assert not uvicorn.run.call_args.args[0].state.console.answer_available
     reranker.assert_not_called()
+
+
+def test_console_new_tenant(console, tmp_path):
+    make_client, admin_id, admin, reader = console
+    client = make_client()
+    route = "/api/console/tenants"
+    body = {"tenant": "  gamma ", "scopes": ["read"], "label": "first", "max_points": 30}
+    assert make_client(auth=False).post(route, json=body).status_code == 403
+    assert client.post(route, headers=reader, json=body).status_code == 403
+    assert client.post(route, headers=admin, json={**body, "burst": 0}).status_code == 400
+    response = client.post(route, headers=admin, json=body)
+    assert response.status_code == 201
+    created = response.json()
+    assert created["tenant"] == "gamma"
+    assert created["quota"]["max_points"] == 30
+
+    store = FileKeyStore(tmp_path / "keys.json")
+    principal = store.verify(created["key"])
+    assert principal is not None and principal.tenant == "gamma"
+    keys = client.get("/api/keys", headers=admin).json()["keys"]
+    record = next(key for key in keys if key["id"] == created["id"])
+    assert record["last_used_at"].endswith("+00:00")
+    assert "key" not in record and "hash" not in record
+
+    assert client.post(route, headers=admin, json={**body, "max_points": 40}).status_code == 409
+    quotas = client.get("/api/quotas", headers=admin).json()["quotas"]
+    assert [quota["max_points"] for quota in quotas if quota["tenant"] == "gamma"] == [30]
+    response = client.post(route, headers=admin, json={"tenant": "delta", "scopes": ["read"]})
+    assert response.status_code == 201 and response.json()["quota"] is None
+
+    events = client.get("/api/audit", headers=admin).json()["events"]
+    changes = [e for e in events if e["tenant"] == "gamma"]
+    assert {(e["action"], e["actor"]) for e in changes} == {
+        ("keys.issue", f"key:{admin_id}"),
+        ("quota.set", f"key:{admin_id}"),
+    }
+    assert len(changes) == 2
+    assert created["key"] not in str(events)
+
+
+def test_console_jobs_routes(console, monkeypatch):
+    make_client, admin_id, admin, reader = console
+    store = Mock()
+    entered, release, finished = Event(), Event(), Event()
+
+    def backfill(*, on_batch):
+        entered.set()
+        assert release.wait(5)
+        on_batch(10)
+        return 10
+
+    store.backfill_sparse_text.side_effect = backfill
+    monkeypatch.setattr(cli, "VectorStore", Mock(return_value=store))
+    audit = jobs._audit
+
+    def record(action, job, **kwargs):
+        audit(action, job, **kwargs)
+        if action == "job.finish":
+            finished.set()
+
+    monkeypatch.setattr(jobs, "_audit", record)
+    client = make_client()
+    route = "/api/console/jobs"
+    body = {"kind": "sparse_backfill", "options": {}}
+    public = make_client(auth=False)
+    for method, path, kwargs in [
+        ("GET", route, {}),
+        ("POST", route, {"json": body}),
+        ("POST", f"{route}/missing/cancel", {}),
+    ]:
+        assert public.request(method, path, **kwargs).status_code == 403
+        assert client.request(method, path, headers=reader, **kwargs).status_code == 403
+    assert client.post(f"{route}/missing/cancel", headers=admin).status_code == 404
+    response = client.post(route, json=body, headers=admin)
+    assert response.status_code == 202
+    job_id = response.json()["id"]
+    try:
+        assert entered.wait(5)
+        assert client.post(route, json=body, headers=admin).status_code == 409
+        assert client.post(f"{route}/{job_id}/cancel", headers=admin).status_code == 202
+    finally:
+        release.set()
+        assert finished.wait(5)
+
+    job, = client.get(route, headers=admin).json()["jobs"]
+    assert (job["id"], job["status"], job["actor"]) == (job_id, "cancelled", f"key:{admin_id}")
+    events = client.get("/api/audit", headers=admin).json()["events"]
+    assert {e["action"] for e in events if e["details"].get("id") == job_id} == {
+        "job.start", "job.cancel", "job.finish",
+    }
 
 
 def test_static_files_and_security_headers(console):

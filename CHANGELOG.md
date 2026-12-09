@@ -7,6 +7,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ## [Unreleased]
 
 ### Added
+- Admin inspector APIs for tenant provisioning and persistent collection maintenance jobs,
+  plus last-used timestamps for file-backed service keys.
 - Opt-in SQLite hourly statistics for HTTP and MCP, with an admin inspector overview API.
 - Admin inspector APIs for traced recall and reranker comparison, answer synthesis,
   memory lookup, audited invalidation and deletion, and feedback.

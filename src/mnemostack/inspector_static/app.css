@@ -75,3 +75,7 @@
  ol.tags{list-style:none;padding:0;margin:0}
  ol.tags li{display:flex;gap:.5rem;padding:.35rem 0;border-bottom:1px solid #8883;font-size:.85rem}
  ol.tags li .mono{flex:1;min-width:0;word-break:break-all}
+ /* console: jobs */
+ .prog{width:7rem;height:6px;border-radius:3px;background:#8882;overflow:hidden}
+ .prog .fill{height:6px;background:#2f4fc4}
+ td.st-failed{color:#c44} td.st-succeeded{color:#2a8} td.st-running{font-weight:600}

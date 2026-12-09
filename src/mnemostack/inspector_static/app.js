@@ -21,8 +21,9 @@ $$("nav.tabs button").forEach(b=>b.addEventListener("click",()=>{
 }));
 function showTab(name){
   $$("nav.tabs button").forEach(x=>x.classList.toggle("active",x.dataset.tab===name));
-  for(const t of ["overview","browse","search","memory","keys","quotas","audit"])$("#tab-"+t).hidden=(t!==name);
+  for(const t of ["overview","browse","search","memory","keys","quotas","jobs","audit"])$("#tab-"+t).hidden=(t!==name);
   if(name==="overview")loadConsoleOverview();
+  if(name==="jobs")loadJobs();
 }
 
 // ---- browse ----
@@ -72,8 +73,9 @@ async function loadKeys(){
     `<tr><td class="mono">${esc(k.id)}</td><td>${esc(k.tenant)}</td>
       <td>${(k.scopes||[]).map(s=>'<span class="pill">'+esc(s)+'</span>').join(" ")}</td>
       <td>${esc(k.label||"")}</td><td class="muted">${esc(k.created_at||"")}</td>
+      <td class="muted">${esc(k.last_used_at?k.last_used_at.replace("T"," ").slice(0,16):"never")}</td>
       <td><button data-revoke="${esc(k.id)}">revoke</button></td></tr>`).join("")
-    ||'<tr><td colspan="6" class="muted">no keys</td></tr>';
+    ||'<tr><td colspan="7" class="muted">no keys</td></tr>';
 }
 $("#k-issue").addEventListener("click",async()=>{
   $("#k-err").textContent="";$("#k-plain").hidden=true;
@@ -189,6 +191,59 @@ async function loadConsoleOverview(){
 $("#o-refresh").addEventListener("click",loadConsoleOverview);
 $("#o-hours").addEventListener("change",loadConsoleOverview);
 $("#o-tenant").addEventListener("change",loadConsoleOverview);
+
+// ---- new tenant ----
+$("#nt-form").addEventListener("submit",async e=>{
+  e.preventDefault();$("#nt-err").textContent="";$("#nt-plain").hidden=true;
+  const tenantId=$("#nt-tenant").value;if(!tenantId.trim()){$("#nt-err").textContent="tenant required";return;}
+  const body={tenant:tenantId,scopes:$$(".nt-scope").filter(c=>c.checked).map(c=>c.value),label:$("#nt-label").value};
+  for(const [id,key,re] of [["#nt-points","max_points",/^\d+$/],["#nt-rps","max_rps",/^\d*\.?\d+$/]]){
+    const v=$(id).value.trim();if(!v)continue;
+    if(!re.test(v)){$("#nt-err").textContent=key+" must be a number";return;}
+    body[key]=key==="max_points"?parseInt(v,10):parseFloat(v);
+  }
+  try{const d=await j("/api/console/tenants",{method:"POST",body:JSON.stringify(body)});
+    const box=$("#nt-plain");box.hidden=false;box.textContent="";
+    box.append("Tenant ",el("b","",d.tenant)," created. Key ",el("b","mono",d.key)," — copy it now, it is not shown again.");
+    $("#nt-tenant").value=$("#nt-label").value=$("#nt-points").value=$("#nt-rps").value="";
+    await loadKeys();try{await loadQuotas();}catch(_){}}
+  catch(err){$("#nt-err").textContent=err.message;}
+});
+
+// ---- maintenance jobs ----
+let JOBS_TIMER=null;
+const JOB_NAMES={text_index:"Full-text index",payload_index:"Payload index",sparse_backfill:"Sparse vector backfill",snapshot:"Snapshot"};
+const short=ts=>ts?String(ts).replace("T"," ").slice(0,19):"";
+async function loadJobs(){
+  clearTimeout(JOBS_TIMER);
+  let d;try{d=await j("/api/console/jobs");}catch(e){$("#j-err").textContent=e.message;return;}
+  const rows=$("#j-rows");rows.textContent="";
+  for(const job of d.jobs){
+    const tr=el("tr");
+    const st=el("td","st-"+job.status,job.status);
+    const pr=el("td");if(job.progress!=null){const b=el("div","prog");const f=el("div","fill");f.style.width=Math.round(100*job.progress)+"%";b.appendChild(f);pr.append(b,el("span","muted small"," "+Math.round(100*job.progress)+"%"));}
+    const act=el("td");
+    if(job.status==="running"||job.status==="queued")act.appendChild(btn("Cancel",async()=>{
+      try{await j("/api/console/jobs/"+encodeURIComponent(job.id)+"/cancel",{method:"POST",body:"{}"});}catch(e){alert(e.message);}
+      loadJobs();}));
+    tr.append(el("td","",JOB_NAMES[job.kind]||job.kind),el("td","mono",job.collection),st,pr,el("td","muted",short(job.started_at)),
+      el("td","muted",short(job.finished_at)),el("td","muted",job.actor),el("td","muted small",job.error||job.message||""),act);
+    rows.appendChild(tr);
+  }
+  if(!d.jobs.length)rows.appendChild(el("tr")).appendChild(el("td","muted","no jobs yet")).colSpan=9;
+  if(!$("#tab-jobs").hidden&&d.jobs.some(x=>x.status==="running"||x.status==="queued"))JOBS_TIMER=setTimeout(loadJobs,3000);
+}
+$("#j-kind").addEventListener("change",()=>{$("#j-pi").hidden=$("#j-kind").value!=="payload_index";});
+$("#j-form").addEventListener("submit",async e=>{
+  e.preventDefault();$("#j-err").textContent="";
+  const kind=$("#j-kind").value,options={};
+  if($("#j-coll").value.trim())options.collection=$("#j-coll").value;
+  if(kind==="payload_index"){options.field=$("#j-field").value;options.schema=$("#j-schema").value;}
+  if(!confirm("Start "+(JOB_NAMES[kind]||kind)+" on "+(options.collection||"the configured collection")+"?"))return;
+  try{await j("/api/console/jobs",{method:"POST",body:JSON.stringify({kind,options})});}
+  catch(err){$("#j-err").textContent=err.message;}
+  loadJobs();
+});
 
 // ---- console helpers ----
 function el(tag,cls,text){const e=document.createElement(tag);if(cls)e.className=cls;if(text!=null)e.textContent=String(text);return e;}
@@ -396,6 +451,7 @@ async function probeManage(){
   $('nav.tabs button[data-tab="overview"]').hidden=false;
   $('nav.tabs button[data-tab="search"]').hidden=false;
   $('nav.tabs button[data-tab="memory"]').hidden=false;
+  $('nav.tabs button[data-tab="jobs"]').hidden=false;
   showTab("overview");
   // Quotas independently: a broken/unreadable quota store (503) must not hide the
   // otherwise-usable keys panel — and vice versa (external keys, local quotas).

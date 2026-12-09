@@ -17,6 +17,7 @@
  <button data-tab="memory" hidden>Memory</button>
  <button data-tab="keys" hidden>Keys</button>
  <button data-tab="quotas" hidden>Quotas</button>
+ <button data-tab="jobs" hidden>Maintenance</button>
  <button data-tab="audit" hidden>Audit</button>
 </nav>
 
@@ -128,6 +129,20 @@
 <datalist id="tenant-ids"></datalist>
 
 <section id="tab-keys" hidden>
+ <form class="panel" id="nt-form">
+  <b>New tenant</b> <span class="muted">(a key and an optional quota in one step)</span>
+  <div class="bar">
+   <input type="text" id="nt-tenant" placeholder="tenant id">
+   <label class="chk"><input type="checkbox" class="nt-scope" value="read" checked>read</label>
+   <label class="chk"><input type="checkbox" class="nt-scope" value="write" checked>write</label>
+   <input type="text" id="nt-label" placeholder="label (optional)" size="14">
+   <input type="text" id="nt-points" placeholder="max_points" size="10">
+   <input type="text" id="nt-rps" placeholder="max_rps" size="8">
+   <button type="submit">Create</button>
+   <span class="err" id="nt-err"></span>
+  </div>
+  <div class="plaintext" id="nt-plain" hidden></div>
+ </form>
  <div class="panel">
   <b>Issue a service key</b>
   <div class="bar">
@@ -143,8 +158,32 @@
    keys and quotas, not just the tenant above.</div>
   <div class="plaintext" id="k-plain" hidden></div>
  </div>
- <table><thead><tr><th>id</th><th>tenant</th><th>scopes</th><th>label</th><th>created</th><th></th></tr></thead>
+ <table><thead><tr><th>id</th><th>tenant</th><th>scopes</th><th>label</th><th>created</th><th>last used</th><th></th></tr></thead>
  <tbody id="k-rows"></tbody></table>
+</section>
+
+<section id="tab-jobs" hidden>
+ <form class="panel" id="j-form">
+  <b>Start a maintenance job</b>
+  <div class="bar">
+   <label>job <select id="j-kind">
+    <option value="text_index">Full-text index</option>
+    <option value="payload_index">Payload index</option>
+    <option value="sparse_backfill">Sparse vector backfill</option>
+    <option value="snapshot">Snapshot</option>
+   </select></label>
+   <label>collection <input type="text" id="j-coll" placeholder="the configured one" size="16"></label>
+   <span id="j-pi" hidden>
+    <label>field <input type="text" id="j-field" placeholder="source" size="12"></label>
+    <label>schema <select id="j-schema"><option>keyword</option><option>integer</option><option>float</option><option>bool</option><option>datetime</option><option>uuid</option><option>text</option></select></label>
+   </span>
+   <button type="submit" class="primary">Start</button>
+   <span class="err" id="j-err"></span>
+  </div>
+  <div class="muted small">One job runs per collection. Index and snapshot jobs cannot be cancelled once started; a sparse backfill stops between batches.</div>
+ </form>
+ <table><thead><tr><th>job</th><th>collection</th><th>status</th><th>progress</th><th>started</th><th>finished</th><th>by</th><th>details</th><th></th></tr></thead>
+ <tbody id="j-rows"></tbody></table>
 </section>
 
 <section id="tab-quotas" hidden>
