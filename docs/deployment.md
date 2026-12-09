@@ -603,6 +603,12 @@ For multi-tenant use, `mcp-serve --auth` runs the process as one authenticated t
 
 `mnemostack inspect --auth` turns it into a **tenant-administration console**: every `/api` call then requires an **admin**-scoped service key, and management panels appear for issuing/revoking service keys (a new key's plaintext is shown once) and setting/removing quotas. Auth is by header (no cookies, so no CSRF); revoking the last admin key is refused so the console can't lock itself out. Because it now exposes key metadata and mutation, keep it on a trusted interface / behind TLS. Without `--auth` the management endpoints return `403` and the console stays the read-only browser.
 
+Memory lookup, invalidation, deletion, and feedback require an explicit tenant or a configured default tenant. Invalidation, deletion, and feedback record their outcomes as `memory.invalidate`, `memory.delete`, and `memory.feedback` when auditing is enabled.
+
+`inspect` and `serve` resolve the learning-state file in the same order. An explicit `--state-path` takes precedence over `MNEMOSTACK_STATE_PATH`, followed by the built-in default. If `serve` uses a custom path, use the same path for `inspect` so console feedback reaches that deployment's learning state.
+
+With `--auth`, admin keys can also call `/api/console/recall` for traced recall without recording access or learning state. Set `compare: true` to also get the `without_reranker` result list and its `without_reranker_degraded` and `without_reranker_notes` fields. `/api/console/answer` uses the same query scope and returns HTTP 501 when the LLM is unavailable. Both accept an optional `tenant` and otherwise use the server's default scope. `GET /api/console/memory/{id}` returns the payload and validity fields. Use `POST /api/console/memory/{id}/invalidate` or `DELETE /api/console/memory/{id}` with a `tenant` query parameter or a configured default tenant. Both operations are audited when `MNEMOSTACK_AUDIT_FILE` is set. `POST /api/console/feedback` submits feedback using the tenant in the request body or the configured default. `inspect` takes the same recall flags as `serve`. Its `--memgraph-uri` defaults to the configured graph URI and leaves graph disabled when no URI is configured. Record lookup, browsing, invalidation, and deletion need only Qdrant.
+
 ### `GEMINI_API_KEY` handling
 
 Only set provider keys for providers you use. For Gemini:

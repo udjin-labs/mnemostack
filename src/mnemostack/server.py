@@ -30,6 +30,7 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from functools import partial
+from types import SimpleNamespace
 from typing import Annotated, Any, Literal
 
 from .recall.filters import validate_filters
@@ -1182,6 +1183,176 @@ def _prometheus_dump(rec: InMemoryRecorder, include_tenant: bool = False) -> str
     return "\n".join(lines) + "\n"
 
 
+def _selector_problem(ids: Any, source: Any) -> str | None:
+    """Exactly one selector: a request naming both is ambiguous about
+    which one bounds the operation, and one naming neither would be an
+    unscoped lifecycle call."""
+    if (ids is None) == (source is None):
+        return "exactly one of ids/source is required"
+    if source is not None:
+        return validate_remote_source(source)
+    return None
+
+
+def _invalidate(
+    req: InvalidateRequest, tenant: str | None, *, store: VectorStore, windows_on: bool
+) -> InvalidateResponse:
+    problem = _selector_problem(req.ids, req.source)
+    if problem is None:
+        problem = (
+            validate_remote_invalidate(
+                req.ids, req.invalidated_at, req.valid_until, req.index_root
+            )
+            if req.ids is not None
+            else validate_invalidate_options(
+                req.invalidated_at, req.valid_until, req.index_root
+            )
+        )
+    if problem:
+        raise HTTPException(status_code=400, detail=problem)
+    tkw: dict[str, Any] = {"tenant": tenant} if tenant is not None else {}
+    # Dedup AFTER coercion ("7" and 7 are the same point): the store
+    # counts per requested id, so duplicates would inflate `invalidated`
+    # past the number of points actually touched.
+    complete = True
+    try:
+        if not store.collection_exists():
+            # Fresh deployment before the first write: the collection is
+            # created lazily by /memories. Nothing exists — the same
+            # "unknown ids are skipped" semantics, not a 500.
+            return InvalidateResponse(
+                requested=len(req.ids or []), invalidated=0, complete=True
+            )
+
+        def _invalidate(point_ids: list[Any]) -> int:
+            if not point_ids:
+                return 0
+            return store.invalidate(
+                point_ids,
+                invalidated_at=req.invalidated_at,
+                valid_until=req.valid_until,
+                index_root=req.index_root,
+                **tkw,
+            )
+
+        if req.source is not None:
+            with source_retraction(
+                store, req.source, tenant=tenant, active=windows_on
+            ) as selection:
+                ids, payloads, more = find_source_points(
+                    store,
+                    req.source,
+                    tenant=tenant,
+                    index_root=req.index_root,
+                    limit=REMOTE_SOURCE_BATCH,
+                    # Without this the next call re-selects the same first
+                    # batch forever: an invalidated point keeps its source.
+                    # Consequence, documented rather than papered over:
+                    # source retraction is FIRST-RETRACTION-WINS. A point
+                    # already invalidated keeps the `invalidated_at` and
+                    # `valid_until` values it currently has on
+                    # a later source-scoped call. To change an existing
+                    # retraction's world-time bound, name the point by id.
+                    skip_invalidated=True,
+                )
+                complete = not more
+                # Window chunks built for API-written memories are
+                # derived data: deleted, not retracted, as by id.
+                ids = selection.take_windows(ids, payloads)
+                requested = len(ids)
+                updated = _invalidate(ids)
+        else:
+            ids = list(dict.fromkeys(coerce_point_ids(req.ids or [])))
+            requested = len(req.ids or [])
+            with member_retraction(store, ids, tenant=tenant, active=windows_on):
+                updated = _invalidate(ids)
+    except Exception as exc:
+        log.exception("invalidate endpoint failed")
+        raise HTTPException(status_code=500, detail="invalidate failed") from exc
+    counter("mnemostack.server.invalidate", updated)
+    return InvalidateResponse(
+        requested=requested, invalidated=updated, complete=complete
+    )
+
+
+def _delete_memories(
+    req: DeleteMemoriesRequest, tenant: str | None, *, store: VectorStore, windows_on: bool
+) -> DeleteMemoriesResponse:
+    problem = _selector_problem(req.ids, req.source)
+    if problem is None:
+        problem = (
+            validate_remote_invalidate(req.ids, None, None, req.index_root)
+            if req.ids is not None
+            else validate_invalidate_options(None, None, req.index_root)
+        )
+    if problem:
+        raise HTTPException(status_code=400, detail=problem)
+    tkw: dict[str, Any] = {"tenant": tenant} if tenant is not None else {}
+    # Dedup AFTER coercion — duplicates would inflate `deleted`.
+    ids = list(dict.fromkeys(coerce_point_ids(req.ids or [])))
+    requested = len(req.ids or [])
+    complete = True
+    source_scoped = req.source is not None
+    try:
+        if not store.collection_exists():
+            # See /invalidate: pre-bootstrap there is nothing to erase.
+            return DeleteMemoriesResponse(
+                requested=requested, deleted=0, complete=True
+            )
+        if source_scoped:
+            # See /invalidate. The windows of the selection are deleted
+            # with it; the block also covers those of a later batch.
+            with source_retraction(
+                store, req.source or "", tenant=tenant, active=windows_on
+            ) as selection:
+                # The finder already re-validated payload ownership and the
+                # index_root guard, so no second precheck is needed here.
+                ids, payloads, more = find_source_points(
+                    store,
+                    req.source or "",
+                    tenant=tenant,
+                    index_root=req.index_root,
+                    limit=REMOTE_SOURCE_BATCH,
+                )
+                complete = not more
+                requested = len(ids)
+                selection.note(ids, payloads)
+                deleted = store.delete_points(ids, **tkw) if ids else 0
+            counter("mnemostack.server.deleted", deleted)
+            return DeleteMemoriesResponse(
+                requested=requested, deleted=deleted, complete=complete
+            )
+        if req.index_root is not None or tenant is None:
+            # One retrieve serves two jobs. (1) The index_root owner
+            # guard, matching /invalidate: points owned by a DIFFERENT
+            # root are skipped; untagged points pass (documented). (2)
+            # In unscoped mode delete_points performs no existence
+            # check — without this precheck `deleted` would echo the
+            # request instead of counting actual removals.
+            found = store.client.retrieve(
+                store.collection, ids=ids, with_payload=["index_root"]
+            )
+            keep = {
+                str(p.id)
+                for p in found
+                if req.index_root is None
+                or (getattr(p, "payload", None) or {}).get("index_root")
+                in (None, req.index_root)
+            }
+            ids = [pid for pid in ids if str(pid) in keep]
+        # See /invalidate: erased text must not stay readable through a
+        # window chunk that holds it.
+        with member_retraction(store, ids, tenant=tenant, active=windows_on):
+            deleted = store.delete_points(ids, **tkw) if ids else 0
+    except Exception as exc:
+        log.exception("delete memories endpoint failed")
+        raise HTTPException(status_code=500, detail="delete failed") from exc
+    counter("mnemostack.server.deleted", deleted)
+    return DeleteMemoriesResponse(
+        requested=requested, deleted=deleted, complete=complete
+    )
+
+
 def build_app(config: ServerConfig | None = None) -> FastAPI:
     cfg = config or ServerConfig.from_env()
     reranker: RecallReranker | None = None
@@ -1735,12 +1906,16 @@ def build_app(config: ServerConfig | None = None) -> FastAPI:
         tenant: str | None = None,
         record: bool = True,
         retry_on_weak: bool | None = None,
+        *,
+        record_learning: bool = True,
+        use_reranker: bool = True,
     ):
         trace = RecallTrace()
         # Reranking is part of the full pipeline; if it was requested but the
         # LLM never initialized, that is a degradation worth surfacing. With
         # full_pipeline=False the reranker is off by request, not degraded.
-        if full_pipeline and reranker is None:
+        active_reranker = reranker if full_pipeline and use_reranker else None
+        if full_pipeline and use_reranker and reranker is None:
             trace.mark("reranker:unavailable")
         arm_limits: dict[str, Any] = {}
         if cfg.arm_depth is not None:
@@ -1750,7 +1925,7 @@ def build_app(config: ServerConfig | None = None) -> FastAPI:
             query,
             limit,
             pipeline=pipeline if full_pipeline else None,
-            reranker=reranker if full_pipeline else None,
+            reranker=active_reranker,
             filters=filters,
             trace=trace,
             # Per-request budget wins; unset falls back to the server-wide
@@ -1785,7 +1960,7 @@ def build_app(config: ServerConfig | None = None) -> FastAPI:
                 results=results,
                 below=cfg.retry_weak_below,
                 pipeline=pipeline if full_pipeline else None,
-                reranker=reranker if full_pipeline else None,
+                reranker=active_reranker,
                 filters=filters,
                 trace=trace,
                 token_budget=token_budget if token_budget is not None else cfg.token_budget,
@@ -1806,7 +1981,7 @@ def build_app(config: ServerConfig | None = None) -> FastAPI:
                     counter("mnemostack.server.recall_retried", 1, labels={"tenant": tenant})
                 else:
                     counter("mnemostack.server.recall_retried", 1)
-        if cfg.auto_record_ior:
+        if cfg.auto_record_ior and record_learning:
             # Record into the caller's tenant partition so auto-IoR is per-tenant.
             record_recall_events(pipeline, results, tenant)
         if cfg.record_access and record:
@@ -1833,6 +2008,9 @@ def build_app(config: ServerConfig | None = None) -> FastAPI:
         tenant: str | None = None,
         record: bool = True,
         retry_on_weak: bool | None = None,
+        *,
+        record_learning: bool = True,
+        use_reranker: bool = True,
     ):
         """Offload the blocking recall stack to a worker thread.
 
@@ -1852,6 +2030,8 @@ def build_app(config: ServerConfig | None = None) -> FastAPI:
             tenant,
             record,
             retry_on_weak,
+            record_learning=record_learning,
+            use_reranker=use_reranker,
         )
 
     @app.get("/", include_in_schema=False)
@@ -1970,6 +2150,15 @@ def build_app(config: ServerConfig | None = None) -> FastAPI:
 
     @app.post("/recall", response_model=RecallResponse)
     async def recall_endpoint(req: RecallRequest, principal=Depends(_require("read"))):  # noqa: B008 — FastAPI DI pattern
+        return await _recall(req, _tenant_of(principal))
+
+    async def _recall(
+        req: RecallRequest,
+        tenant: str | None,
+        *,
+        record: bool = True,
+        use_reranker: bool = True,
+    ) -> RecallResponse:
         try:
             results, trace = await _run_recall(
                 req.query,
@@ -1979,9 +2168,11 @@ def build_app(config: ServerConfig | None = None) -> FastAPI:
                 req.token_budget,
                 req.include_invalidated,
                 req.as_of,
-                _tenant_of(principal),
-                True,  # record access here; /answer defers until it answers
+                tenant,
+                record,
                 req.retry_on_weak,
+                record_learning=record,
+                use_reranker=use_reranker,
             )
         except CrossTenantRecallError as exc:
             # A misconfiguration the operator must fix, not a server fault.
@@ -2008,6 +2199,9 @@ def build_app(config: ServerConfig | None = None) -> FastAPI:
         pretending. Under auth the lookup is tenant-scoped — another tenant's
         point is indistinguishable from an absent one.
         """
+        return await _resolve(chunk_id, _tenant_of(principal))
+
+    async def _resolve(chunk_id: str, tenant: str | None) -> dict[str, Any]:
         from mnemostack.provenance import resolve_citation
 
         try:
@@ -2016,7 +2210,7 @@ def build_app(config: ServerConfig | None = None) -> FastAPI:
                     resolve_citation,
                     store,
                     chunk_id,
-                    tenant=_tenant_of(principal),
+                    tenant=tenant,
                     text_key=cfg.text_key,
                     allowed_roots=list(cfg.resolve_roots),
                 )
@@ -2028,6 +2222,11 @@ def build_app(config: ServerConfig | None = None) -> FastAPI:
 
     @app.post("/answer", response_model=AnswerResponse)
     async def answer_endpoint(req: AnswerRequest, principal=Depends(_require("read"))):  # noqa: B008 — FastAPI DI pattern
+        return await _answer(req, _tenant_of(principal))
+
+    async def _answer(
+        req: AnswerRequest, tenant: str | None, *, record: bool = True
+    ) -> AnswerResponse:
         if answer_gen is None:
             # Count the outage: this returns before AnswerGenerator.generate()
             # can emit mnemostack.answer.errors, so without this the operator's
@@ -2040,7 +2239,6 @@ def build_app(config: ServerConfig | None = None) -> FastAPI:
         # Resolve the effective budget once: the generator needs it too, or
         # its retry paths would prompt over fresh unbudgeted sub-recalls.
         token_budget = req.token_budget if req.token_budget is not None else cfg.token_budget
-        tenant = _tenant_of(principal)
         try:
             results, trace = await _run_recall(
                 req.query,
@@ -2055,6 +2253,7 @@ def build_app(config: ServerConfig | None = None) -> FastAPI:
                 False,
                 # And no weak-recall retry: the generator has its own.
                 False,
+                record_learning=record,
             )
             # recall_filters keeps the answer generator's retry sub-recalls
             # inside the same filtered scope; the validity view AND the tenant
@@ -2078,7 +2277,7 @@ def build_app(config: ServerConfig | None = None) -> FastAPI:
         except Exception as exc:
             log.exception("answer endpoint failed")
             raise HTTPException(status_code=500, detail="answer failed") from exc
-        if cfg.record_access:
+        if cfg.record_access and record:
             # HERE, not next to the recall: a generation failure returns 500
             # with no memories, and an access the caller never received must
             # not be counted. Off the event loop, and fail-open like the
@@ -2123,6 +2322,9 @@ def build_app(config: ServerConfig | None = None) -> FastAPI:
         learning state (Q-table, IoR log) it updates is partitioned by the key's
         tenant, so one tenant's feedback can't shift another tenant's ranking.
         """
+        return _feedback(req, _tenant_of(principal))
+
+    def _feedback(req: FeedbackRequest, tenant: str | None) -> FeedbackResponse:
         try:
             outcome = apply_feedback(
                 pipeline,
@@ -2133,7 +2335,7 @@ def build_app(config: ServerConfig | None = None) -> FastAPI:
                 source=req.source,
                 sources=req.sources,
                 reward=req.reward,
-                tenant=_tenant_of(principal),
+                tenant=tenant,
             )
         except Exception as exc:
             log.exception("feedback endpoint failed")
@@ -2437,16 +2639,6 @@ def build_app(config: ServerConfig | None = None) -> FastAPI:
         counter("mnemostack.server.triples_closed", closed)
         return TripleInvalidateResponse(closed=closed)
 
-    def _selector_problem(ids: Any, source: Any) -> str | None:
-        """Exactly one selector: a request naming both is ambiguous about
-        which one bounds the operation, and one naming neither would be an
-        unscoped lifecycle call."""
-        if (ids is None) == (source is None):
-            return "exactly one of ids/source is required"
-        if source is not None:
-            return validate_remote_source(source)
-        return None
-
     @app.get("/memories", response_model=MemoryListResponse)
     def list_memories(
         source: str,
@@ -2559,83 +2751,8 @@ def build_app(config: ServerConfig | None = None) -> FastAPI:
         a later source-scoped call (and is not counted in `requested`).
         Retract by id to change an existing retraction's bounds.
         """
-        problem = _selector_problem(req.ids, req.source)
-        if problem is None:
-            problem = (
-                validate_remote_invalidate(
-                    req.ids, req.invalidated_at, req.valid_until, req.index_root
-                )
-                if req.ids is not None
-                else validate_invalidate_options(
-                    req.invalidated_at, req.valid_until, req.index_root
-                )
-            )
-        if problem:
-            raise HTTPException(status_code=400, detail=problem)
-        tenant = _tenant_of(principal)
-        tkw: dict[str, Any] = {"tenant": tenant} if tenant is not None else {}
-        # Dedup AFTER coercion ("7" and 7 are the same point): the store
-        # counts per requested id, so duplicates would inflate `invalidated`
-        # past the number of points actually touched.
-        complete = True
-        try:
-            if not store.collection_exists():
-                # Fresh deployment before the first write: the collection is
-                # created lazily by /memories. Nothing exists — the same
-                # "unknown ids are skipped" semantics, not a 500.
-                return InvalidateResponse(
-                    requested=len(req.ids or []), invalidated=0, complete=True
-                )
-            windows_on = cfg.remote_window_size > 1
-
-            def _invalidate(point_ids: list[Any]) -> int:
-                if not point_ids:
-                    return 0
-                return store.invalidate(
-                    point_ids,
-                    invalidated_at=req.invalidated_at,
-                    valid_until=req.valid_until,
-                    index_root=req.index_root,
-                    **tkw,
-                )
-
-            if req.source is not None:
-                with source_retraction(
-                    store, req.source, tenant=tenant, active=windows_on
-                ) as selection:
-                    ids, payloads, more = find_source_points(
-                        store,
-                        req.source,
-                        tenant=tenant,
-                        index_root=req.index_root,
-                        limit=REMOTE_SOURCE_BATCH,
-                        # Without this the next call re-selects the same first
-                        # batch forever: an invalidated point keeps its source.
-                        # Consequence, documented rather than papered over:
-                        # source retraction is FIRST-RETRACTION-WINS. A point
-                        # already invalidated keeps the `invalidated_at` and
-                        # `valid_until` values it currently has on
-                        # a later source-scoped call. To change an existing
-                        # retraction's world-time bound, name the point by id.
-                        skip_invalidated=True,
-                    )
-                    complete = not more
-                    # Window chunks built for API-written memories are
-                    # derived data: deleted, not retracted, as by id.
-                    ids = selection.take_windows(ids, payloads)
-                    requested = len(ids)
-                    updated = _invalidate(ids)
-            else:
-                ids = list(dict.fromkeys(coerce_point_ids(req.ids or [])))
-                requested = len(req.ids or [])
-                with member_retraction(store, ids, tenant=tenant, active=windows_on):
-                    updated = _invalidate(ids)
-        except Exception as exc:
-            log.exception("invalidate endpoint failed")
-            raise HTTPException(status_code=500, detail="invalidate failed") from exc
-        counter("mnemostack.server.invalidate", updated)
-        return InvalidateResponse(
-            requested=requested, invalidated=updated, complete=complete
+        return _invalidate(
+            req, _tenant_of(principal), store=store, windows_on=cfg.remote_window_size > 1
         )
 
     @app.delete("/memories", response_model=DeleteMemoriesResponse)
@@ -2659,80 +2776,20 @@ def build_app(config: ServerConfig | None = None) -> FastAPI:
         does not delete graph facts. `POST /triples/invalidate` and
         `mnemostack_graph_invalidate` close open graph facts without erasing them.
         """
-        problem = _selector_problem(req.ids, req.source)
-        if problem is None:
-            problem = (
-                validate_remote_invalidate(req.ids, None, None, req.index_root)
-                if req.ids is not None
-                else validate_invalidate_options(None, None, req.index_root)
-            )
-        if problem:
-            raise HTTPException(status_code=400, detail=problem)
-        tenant = _tenant_of(principal)
-        tkw: dict[str, Any] = {"tenant": tenant} if tenant is not None else {}
-        # Dedup AFTER coercion — duplicates would inflate `deleted`.
-        ids = list(dict.fromkeys(coerce_point_ids(req.ids or [])))
-        requested = len(req.ids or [])
-        complete = True
-        source_scoped = req.source is not None
-        try:
-            if not store.collection_exists():
-                # See /invalidate: pre-bootstrap there is nothing to erase.
-                return DeleteMemoriesResponse(
-                    requested=requested, deleted=0, complete=True
-                )
-            windows_on = cfg.remote_window_size > 1
-            if source_scoped:
-                # See /invalidate. The windows of the selection are deleted
-                # with it; the block also covers those of a later batch.
-                with source_retraction(
-                    store, req.source or "", tenant=tenant, active=windows_on
-                ) as selection:
-                    # The finder already re-validated payload ownership and the
-                    # index_root guard, so no second precheck is needed here.
-                    ids, payloads, more = find_source_points(
-                        store,
-                        req.source or "",
-                        tenant=tenant,
-                        index_root=req.index_root,
-                        limit=REMOTE_SOURCE_BATCH,
-                    )
-                    complete = not more
-                    requested = len(ids)
-                    selection.note(ids, payloads)
-                    deleted = store.delete_points(ids, **tkw) if ids else 0
-                counter("mnemostack.server.deleted", deleted)
-                return DeleteMemoriesResponse(
-                    requested=requested, deleted=deleted, complete=complete
-                )
-            if req.index_root is not None or tenant is None:
-                # One retrieve serves two jobs. (1) The index_root owner
-                # guard, matching /invalidate: points owned by a DIFFERENT
-                # root are skipped; untagged points pass (documented). (2)
-                # In unscoped mode delete_points performs no existence
-                # check — without this precheck `deleted` would echo the
-                # request instead of counting actual removals.
-                found = store.client.retrieve(
-                    store.collection, ids=ids, with_payload=["index_root"]
-                )
-                keep = {
-                    str(p.id)
-                    for p in found
-                    if req.index_root is None
-                    or (getattr(p, "payload", None) or {}).get("index_root")
-                    in (None, req.index_root)
-                }
-                ids = [pid for pid in ids if str(pid) in keep]
-            # See /invalidate: erased text must not stay readable through a
-            # window chunk that holds it.
-            with member_retraction(store, ids, tenant=tenant, active=windows_on):
-                deleted = store.delete_points(ids, **tkw) if ids else 0
-        except Exception as exc:
-            log.exception("delete memories endpoint failed")
-            raise HTTPException(status_code=500, detail="delete failed") from exc
-        counter("mnemostack.server.deleted", deleted)
-        return DeleteMemoriesResponse(
-            requested=requested, deleted=deleted, complete=complete
+        return _delete_memories(
+            req, _tenant_of(principal), store=store, windows_on=cfg.remote_window_size > 1
         )
 
+    app.state.console = SimpleNamespace(
+        config=cfg,
+        store=store,
+        run_recall_sync=_run_recall_sync,
+        recall=_recall,
+        answer=_answer,
+        answer_available=answer_gen is not None,
+        resolve=_resolve,
+        feedback=_feedback,
+        invalidate=partial(_invalidate, store=store, windows_on=cfg.remote_window_size > 1),
+        delete_memories=partial(_delete_memories, store=store, windows_on=cfg.remote_window_size > 1),
+    )
     return app

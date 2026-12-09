@@ -1,0 +1,149 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>mnemostack inspector</title>
+<link rel="stylesheet" href="/static/app.css"></head><body>
+<h1>mnemostack inspector <span class="muted mono" id="ver"></span> <span class="pill" id="mode">read-only</span></h1>
+<div class="bar" id="keybar" hidden>
+ <b>admin key required</b>
+ <input type="password" id="key" placeholder="admin service key (msk_…)" autocomplete="off">
+ <button id="keygo">Unlock</button>
+ <span class="err" id="keyerr"></span>
+</div>
+<nav class="tabs">
+ <button data-tab="browse" class="active">Browse</button>
+ <button data-tab="search" hidden>Search</button>
+ <button data-tab="memory" hidden>Memory</button>
+ <button data-tab="keys" hidden>Keys</button>
+ <button data-tab="quotas" hidden>Quotas</button>
+ <button data-tab="audit" hidden>Audit</button>
+</nav>
+
+<section id="tab-browse">
+ <div class="bar">
+  <label>tenant <select id="tenant"></select></label> <input id="tenant-manual" placeholder="or type a tenant id" size="16">
+  <input type="text" id="q" placeholder="smoke query (vector search) — empty = browse records">
+  <input type="text" id="filters" placeholder='filters JSON e.g. {"source":"notes.md"}'>
+  <button id="go">Search</button>
+  <span class="muted" id="status"></span>
+ </div>
+ <div class="cards" id="cards"></div>
+ <table><thead><tr><th>id</th><th>source</th><th>text</th><th>state</th></tr></thead>
+ <tbody id="rows"></tbody></table>
+ <pre id="detail" hidden></pre>
+</section>
+
+<section id="tab-search" hidden>
+ <form class="panel" id="s-form">
+  <div class="bar">
+   <label class="sr" for="s-q">Query</label>
+   <input type="text" id="s-q" class="grow" placeholder="ask the memory as an agent would" autocomplete="off">
+   <button type="submit" class="primary">Search</button>
+   <button type="button" id="s-answer">Answer</button>
+  </div>
+  <div class="bar small">
+   <label>tenant <input type="text" id="s-tenant" list="tenant-ids" placeholder="default scope" size="14"></label>
+   <label>limit <input type="number" id="s-limit" value="10" min="1" max="100"></label>
+   <label>as of <input type="text" id="s-asof" placeholder="now (ISO date)" size="16"></label>
+   <label>filters <input type="text" id="s-filters" placeholder='{"source":"notes.md"}' size="22"></label>
+   <label class="chk"><input type="checkbox" id="s-inv">include retracted</label>
+   <label class="chk"><input type="checkbox" id="s-cmp">compare without reranker</label>
+  </div>
+  <span class="err" id="s-err"></span>
+ </form>
+ <div class="split">
+  <div class="main-col">
+   <div class="muted" id="s-status"></div>
+   <div class="panel answer" id="s-ans" hidden></div>
+   <ol class="hits" id="s-hits"></ol>
+   <div id="s-cmpbox" hidden>
+    <h2 class="h2">Without reranker</h2>
+    <div class="err small" id="s-cmpdeg"></div>
+    <ol class="hits compact" id="s-cmphits"></ol>
+   </div>
+  </div>
+  <aside class="panel side-col" id="s-trace" hidden>
+   <h2 class="h2">How this result was built</h2>
+   <div id="s-stages"></div>
+   <div class="lbl">Degraded</div>
+   <div id="s-degraded" class="mono small"></div>
+   <div class="lbl">Notes</div>
+   <div id="s-notes" class="mono small"></div>
+   <button type="button" id="s-copy">Copy as API request</button>
+   <span class="muted small" id="s-copied"></span>
+  </aside>
+ </div>
+</section>
+
+<section id="tab-memory" hidden>
+ <form class="bar" id="m-form">
+  <label>memory id <input type="text" id="m-id" size="38" autocomplete="off"></label>
+  <label>tenant <input type="text" id="m-tenant" list="tenant-ids" placeholder="default scope" size="14"></label>
+  <button type="submit" class="primary">Open</button>
+  <span class="err" id="m-err"></span>
+ </form>
+ <article class="panel" id="m-card" hidden>
+  <div class="bar small" id="m-badges"></div>
+  <p class="memtext" id="m-text"></p>
+  <dl class="meta" id="m-meta"></dl>
+  <div class="lbl">Graph facts</div>
+  <div class="muted small" id="m-graph"></div>
+  <div class="bar actions">
+   <button type="button" id="m-retract" class="warn">Retract</button>
+   <label>valid until <input type="text" id="m-until" placeholder="2026-12-31" size="12"></label>
+   <button type="button" id="m-setuntil">Retract with end date</button>
+   <button type="button" id="m-find">Find in search</button>
+   <button type="button" id="m-delete" class="danger">Delete permanently</button>
+  </div>
+ </article>
+ <div class="muted small" id="m-done"></div>
+ <details class="panel" id="m-rawbox" hidden><summary>Full payload</summary><pre id="m-raw"></pre></details>
+</section>
+<datalist id="tenant-ids"></datalist>
+
+<section id="tab-keys" hidden>
+ <div class="panel">
+  <b>Issue a service key</b>
+  <div class="bar">
+   <input type="text" id="k-tenant" placeholder="tenant id">
+   <label class="chk"><input type="checkbox" class="k-scope" value="read" checked>read</label>
+   <label class="chk"><input type="checkbox" class="k-scope" value="write">write</label>
+   <label class="chk"><input type="checkbox" class="k-scope" value="admin">admin</label>
+   <input type="text" id="k-label" placeholder="label (optional)">
+   <button id="k-issue">Issue</button>
+   <span class="err" id="k-err"></span>
+  </div>
+  <div class="muted">admin is a <b>global</b> operator scope — full access to every tenant's
+   keys and quotas, not just the tenant above.</div>
+  <div class="plaintext" id="k-plain" hidden></div>
+ </div>
+ <table><thead><tr><th>id</th><th>tenant</th><th>scopes</th><th>label</th><th>created</th><th></th></tr></thead>
+ <tbody id="k-rows"></tbody></table>
+</section>
+
+<section id="tab-quotas" hidden>
+ <div class="panel">
+  <b>Set a tenant quota</b> <span class="muted">(blank = leave unchanged; sets only what you fill)</span>
+  <div class="bar">
+   <input type="text" id="q-tenant" placeholder="tenant id">
+   <input type="text" id="q-points" placeholder="max_points" size="10">
+   <input type="text" id="q-rps" placeholder="max_rps" size="8">
+   <input type="text" id="q-burst" placeholder="burst" size="6">
+   <button id="q-set">Set</button>
+   <span class="err" id="q-err"></span>
+  </div>
+ </div>
+ <table><thead><tr><th>tenant</th><th>max_points</th><th>max_rps</th><th>burst</th><th></th></tr></thead>
+ <tbody id="q-rows"></tbody></table>
+</section>
+
+<section id="tab-audit" hidden>
+ <div class="bar">
+  <button id="a-refresh">Refresh</button>
+  <span class="muted" id="a-status"></span>
+ </div>
+ <table><thead><tr><th>time</th><th>action</th><th>actor</th><th>tenant</th><th>outcome</th><th>details</th></tr></thead>
+ <tbody id="a-rows"></tbody></table>
+</section>
+
+<script src="/static/app.js"></script></body></html>

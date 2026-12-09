@@ -1,0 +1,63 @@
+ :root{color-scheme:light dark}
+ [hidden]{display:none!important}
+ body{font:14px/1.5 system-ui,sans-serif;margin:0;padding:1rem;max-width:1100px}
+ h1{font-size:1.1rem;margin:.2rem 0 1rem}
+ .muted{opacity:.65} .mono{font-family:ui-monospace,monospace}
+ .bar{display:flex;gap:.6rem;align-items:center;flex-wrap:wrap;margin-bottom:1rem}
+ select,input,button{font:inherit;padding:.35rem .5rem;border:1px solid #8886;border-radius:6px;background:transparent;color:inherit}
+ input[type=text],input[type=password]{min-width:14rem}
+ button{cursor:pointer}
+ .cards{display:flex;gap:.6rem;flex-wrap:wrap;margin-bottom:1rem}
+ .card{border:1px solid #8884;border-radius:8px;padding:.6rem .9rem;min-width:8rem}
+ .card b{font-size:1.4rem;display:block}
+ .ok{color:#2a8}.bad{color:#c44}.off{opacity:.5}
+ table{border-collapse:collapse;width:100%}
+ th,td{text-align:left;padding:.4rem .5rem;border-bottom:1px solid #8883;vertical-align:top}
+ td.txt{max-width:44rem}
+ tr.stale{opacity:.55}
+ .pill{font-size:.75rem;border:1px solid #8886;border-radius:999px;padding:0 .5rem}
+ pre{white-space:pre-wrap;word-break:break-word;background:#8881;padding:.6rem;border-radius:6px}
+ nav.tabs{display:flex;gap:.3rem;margin:.4rem 0 1rem;border-bottom:1px solid #8883}
+ nav.tabs button{border:0;border-bottom:2px solid transparent;border-radius:0;background:transparent;padding:.4rem .8rem}
+ nav.tabs button.active{border-bottom-color:currentColor;font-weight:600}
+ .panel{border:1px solid #8884;border-radius:8px;padding:.8rem;margin-bottom:1rem}
+ .plaintext{background:#2a81;border:1px solid #2a8;border-radius:6px;padding:.6rem;margin:.6rem 0}
+ .err{color:#c44}
+ label.chk{border:0;padding:0;display:inline-flex;gap:.2rem;align-items:center}
+ #filters{min-width:20rem}
+ /* console: search playground and memory record */
+ .sr{position:absolute;left:-9999px}
+ .small{font-size:.85rem}
+ .grow{flex:1 1 22rem;min-width:0}
+ input[type=number]{width:4.5rem}
+ button.primary{background:#2f4fc4;border-color:#2f4fc4;color:#fff;font-weight:600}
+ button.warn{border-color:#d9731f;color:#b4541a}
+ button.danger{border-color:#c44;color:#c44;margin-left:auto}
+ .split{display:flex;flex-wrap:wrap;gap:1rem;align-items:flex-start}
+ .main-col{flex:3 1 30rem;min-width:0}
+ .side-col{flex:2 1 18rem;min-width:0;display:flex;flex-direction:column;gap:.5rem}
+ .h2{font-size:1rem;margin:.2rem 0 .4rem}
+ .lbl{font-size:.75rem;font-weight:600;letter-spacing:.04em;text-transform:uppercase;opacity:.7;margin-top:.4rem}
+ ol.hits{list-style:none;margin:.5rem 0;padding:0;display:flex;flex-direction:column;gap:.5rem}
+ ol.hits li{border:1px solid #8884;border-radius:8px;padding:.6rem .8rem;display:flex;gap:.8rem}
+ ol.hits li.stale{opacity:.6}
+ ol.hits .rank{font-weight:700;opacity:.55;min-width:1.4rem}
+ ol.hits .body{flex:1;min-width:0;display:flex;flex-direction:column;gap:.35rem}
+ ol.hits .text{margin:0;white-space:pre-wrap;word-break:break-word}
+ ol.hits .meta{display:flex;flex-wrap:wrap;gap:.4rem;align-items:center;font-size:.8rem;opacity:.8}
+ ol.hits .acts{display:flex;flex-direction:column;gap:.3rem}
+ ol.hits .acts button{font-size:.8rem;padding:.2rem .5rem}
+ ol.hits.compact li{padding:.35rem .6rem}
+ .chip{font-size:.75rem;font-weight:600;border-radius:999px;padding:0 .5rem;background:#8882}
+ .chip.retracted{background:#d9731f33}
+ .stage{display:flex;flex-direction:column;gap:.2rem;margin:.25rem 0}
+ .stage .row{display:flex;gap:.5rem;font-size:.85rem}
+ .stage .row .name{font-weight:600;flex:1}
+ .track{height:6px;border-radius:3px;background:#8882;position:relative;overflow:hidden}
+ .track .fill{height:6px;border-radius:3px;background:#2f4fc4}
+ .track .fill.bad{background:#d9731f}
+ .answer{white-space:pre-wrap}
+ .memtext{white-space:pre-wrap;word-break:break-word;font-size:.95rem;line-height:1.55;margin:.4rem 0}
+ dl.meta{display:grid;grid-template-columns:max-content 1fr;gap:.2rem 1rem;margin:.6rem 0;font-size:.85rem}
+ dl.meta dt{opacity:.65} dl.meta dd{margin:0;word-break:break-word}
+ .actions{border-top:1px solid #8883;padding-top:.8rem;margin-top:.8rem}

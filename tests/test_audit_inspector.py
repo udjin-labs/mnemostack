@@ -184,4 +184,4 @@ def test_inspector_audit_tail_scope(monkeypatch, tmp_path, audit_file):
     d = c.get("/api/audit?limit=2", headers=_hdr(admin_key)).json()
     assert d["complete"] is False
     assert [e["tenant"] for e in d["events"]] == ["98", "99"]
-    assert "earlier lines not checked" in insp.INSPECTOR_HTML
+    assert "earlier lines not checked" in c.get("/static/app.js").text

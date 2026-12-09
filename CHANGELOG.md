@@ -6,6 +6,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+- Admin inspector APIs for traced recall and reranker comparison, answer synthesis,
+  memory lookup, audited invalidation and deletion, and feedback.
+
 ## [3.7.1] - 2026-12-09
 
 ### Fixed

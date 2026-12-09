@@ -11,6 +11,8 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import sys
+from dataclasses import replace
 from io import StringIO
 from unittest.mock import MagicMock, patch
 
@@ -660,6 +662,87 @@ def test_serve_honors_auth_enabled_env(monkeypatch):
     with patch.object(srv, "build_app", _fake_build_app):
         cmd_serve(args)
     assert captured["cfg"].auth_enabled is True
+
+
+@pytest.fixture
+def server_cli_configs(monkeypatch):
+    import mnemostack.config as config
+    import mnemostack.inspector as inspector
+    import mnemostack.server as server
+
+    for key in list(os.environ):
+        if key.startswith("MNEMOSTACK_"):
+            monkeypatch.delenv(key)
+    monkeypatch.setattr(config, "DEFAULT_CONFIG_PATHS", [])
+    monkeypatch.setitem(sys.modules, "uvicorn", MagicMock())
+    serve_app = MagicMock()
+    inspector_app = MagicMock()
+    monkeypatch.setattr(server, "build_app", serve_app)
+    monkeypatch.setattr(inspector, "build_inspector_app", inspector_app)
+
+    def run(*flags):
+        parser = build_parser()
+        for command in (["serve", *flags], ["inspect", "--auth", *flags]):
+            args = parser.parse_args(command)
+            assert args.func(args) == 0
+        return serve_app.call_args.args[0], inspector_app.call_args.args[0]
+
+    return run
+
+
+@pytest.mark.parametrize(
+    "flags,field,expected",
+    [
+        (["--provider", "ollama"], "provider_name", "ollama"),
+        (["--embedding-model", "custom"], "embedding_model", "custom"),
+        (["--ollama-host", "http://ollama:11434"], "ollama_host", "http://ollama:11434"),
+        (["--embedding-timeout", "19"], "embedding_timeout", 19),
+        (["--collection", "other"], "collection", "other"),
+        (["--qdrant", "http://vectors:6333"], "qdrant_url", "http://vectors:6333"),
+        (["--secret-policy", "block"], "secret_policy", "block"),
+        (["--memgraph-uri", "bolt://graph:7687"], "graph_uri", "bolt://graph:7687"),
+        (["--memgraph-uri", ""], "graph_uri", ""),
+        (["--graph-timeout", "7.5"], "graph_timeout", 7.5),
+        (["--state-path", "state.json"], "state_path", "state.json"),
+        (["--bm25-path", "notes", "--bm25-path", "wiki"], "bm25_paths", ["notes", "wiki"]),
+        (["--auto-record-ior"], "auto_record_ior", True),
+        (["--record-access"], "record_access", True),
+        (["--access-bonus-max", "0.1"], "access_bonus_max", 0.1),
+        (["--retry-on-weak"], "retry_on_weak", True),
+        (["--retry-weak-below", "3"], "retry_weak_below", 3),
+        (["--vector-floor", "3"], "vector_floor", 3),
+        (["--rerank-mode", "full_reorder"], "rerank_mode", "full_reorder"),
+        (["--token-budget", "900"], "token_budget", 900),
+        (["--tenant", "alpha"], "default_tenant", "alpha"),
+        (["--allow-cross-tenant"], "allow_cross_tenant", True),
+        (["--llm", "none"], "llm_name", "none"),
+        (["--llm-model", "custom"], "llm_model", "custom"),
+    ],
+)
+def test_serve_and_inspect_config_from_recall_flags(server_cli_configs, flags, field, expected):
+    serve, inspect = server_cli_configs(*flags)
+
+    assert getattr(serve, field) == getattr(inspect, field) == expected
+
+
+@pytest.mark.parametrize("graph_uri", [None, "", "bolt://graph:7687"])
+def test_serve_and_inspect_recall_config_without_flags(server_cli_configs, monkeypatch, graph_uri):
+    if graph_uri is not None:
+        monkeypatch.setenv("MNEMOSTACK_GRAPH_URI", graph_uri)
+        monkeypatch.setenv("MNEMOSTACK_BM25_PATHS", "notes")
+        monkeypatch.setenv("MNEMOSTACK_RETRY_WEAK_BELOW", "4")
+        monkeypatch.setenv("MNEMOSTACK_TOKEN_BUDGET", "800")
+        monkeypatch.setenv("MNEMOSTACK_TENANT", "alpha")
+    serve, inspect = server_cli_configs()
+
+    assert inspect.auth_enabled is True
+    assert inspect.graph_health_timeout == inspect.graph_timeout
+    # Only serve falls back to a local graph when none is configured.
+    assert serve.graph_uri == ("bolt://localhost:7687" if graph_uri is None else graph_uri)
+    assert inspect.graph_uri == graph_uri
+    assert inspect == replace(
+        serve, auth_enabled=True, graph_health_timeout=serve.graph_timeout, graph_uri=graph_uri,
+    )
 
 
 def test_cmd_invalidate_calls_store(monkeypatch, capsys):

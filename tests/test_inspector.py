@@ -137,11 +137,12 @@ def test_records_bad_filter_shape_returns_clean_error_not_500(client):
     assert "error" in r.json()
 
 
-def test_console_escapes_attribute_context():
-    # The inline console must escape quotes (data-id lives in an HTML attribute)
+def test_console_escapes_attribute_context(client):
+    # The console must escape quotes (data-id lives in an HTML attribute)
     # so a non-hash record id can't break out into an XSS vector.
-    assert "&quot;" in insp.INSPECTOR_HTML
-    assert '[<&>"\']' in insp.INSPECTOR_HTML
+    js = client.get("/static/app.js").text
+    assert "&quot;" in js
+    assert '[<&>"\']' in js
 
 
 def test_browse_works_without_embedding_provider(monkeypatch):
@@ -209,11 +210,9 @@ def test_records_returns_clean_error_on_bad_filter(client):
     assert d.get("error")
 
 
-def test_inspector_html_has_manual_tenant_and_larger_limit():
-    from mnemostack.inspector import INSPECTOR_HTML
-
-    assert 'id="tenant-manual"' in INSPECTOR_HTML  # inspect any tenant, not just page 1
-    assert "/api/tenants?limit=1000" in INSPECTOR_HTML
+def test_inspector_html_has_manual_tenant_and_larger_limit(client):
+    assert 'id="tenant-manual"' in client.get("/").text
+    assert "/api/tenants?limit=1000" in client.get("/static/app.js").text
 
 
 def test_cmd_inspect_wires_graph_timeout_to_probe(monkeypatch):

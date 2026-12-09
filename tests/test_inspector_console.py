@@ -1,0 +1,353 @@
+"""Inspector console routes backed by the real server and in-memory Qdrant."""
+
+from __future__ import annotations
+
+from dataclasses import replace
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
+
+import pytest
+
+pytest.importorskip("fastapi")
+
+from fastapi.testclient import TestClient  # noqa: E402
+from test_inspector import _FakeProvider, _seeded_store  # noqa: E402
+
+import mnemostack.inspector as inspector  # noqa: E402
+import mnemostack.server as server  # noqa: E402
+from mnemostack import cli  # noqa: E402
+from mnemostack.auth import FileKeyStore  # noqa: E402
+
+
+@pytest.fixture
+def console(monkeypatch, tmp_path):
+    store = _seeded_store()
+    for module in (inspector, server):
+        monkeypatch.setattr(module, "VectorStore", lambda **_: store)
+        monkeypatch.setattr(module, "_make_probe_client", lambda *a, **k: store.client)
+    monkeypatch.setattr(server, "get_provider", lambda *a, **k: _FakeProvider())
+    monkeypatch.setenv("MNEMOSTACK_AUDIT_FILE", str(tmp_path / "audit.jsonl"))
+    keys = FileKeyStore(tmp_path / "keys.json")
+    admin_id, admin_key = keys.issue("ops", ["admin"])
+    _, read_key = keys.issue("alpha", ["read"])
+
+    def client(*, auth=True, **overrides):
+        config = server.ServerConfig(
+            provider_name="fake",
+            llm_name="none",
+            collection="mt",
+            graph_uri=None,
+            auth_enabled=auth,
+            default_tenant="alpha",
+            keys_file=str(tmp_path / "keys.json"),
+            quotas_file=str(tmp_path / "quotas.json"),
+            state_path=str(tmp_path / "state.json"),
+            record_access=True,
+            auto_record_ior=True,
+        )
+        return TestClient(inspector.build_inspector_app(replace(config, **overrides)))
+
+    return client, admin_id, {"X-API-Key": admin_key}, {"X-API-Key": read_key}
+
+
+def test_inspect_cli_disables_llm_reranker(console, monkeypatch, tmp_path):
+    uvicorn = pytest.importorskip("uvicorn")
+    monkeypatch.setenv("MNEMOSTACK_LLM_PROVIDER", "gemini")
+    monkeypatch.setenv("MNEMOSTACK_RERANKER_BACKEND", "llm")
+    monkeypatch.setattr(uvicorn, "run", Mock())
+    build_app = Mock(wraps=server.build_app)
+    get_llm = Mock(wraps=server.get_llm)
+    reranker = Mock()
+    monkeypatch.setattr(inspector, "build_inspector_app", build_app)
+    monkeypatch.setattr(server, "get_llm", get_llm)
+    monkeypatch.setattr(server, "Reranker", reranker)
+    args = cli.build_parser().parse_args([
+        "inspect", "--auth", "--llm", "none", "--llm-model", "test-model",
+        "--keys-file", str(tmp_path / "keys.json"),
+        "--quotas-file", str(tmp_path / "quotas.json"),
+        "--state-path", str(tmp_path / "state.json"),
+    ])
+    assert cli.cmd_inspect(args) == 0
+    (cfg,) = build_app.call_args.args
+    assert cfg.llm_name == "none"
+    assert cfg.llm_model == "test-model"
+    assert get_llm.call_args.args == ("none",)
+    assert not uvicorn.run.call_args.args[0].state.console.answer_available
+    reranker.assert_not_called()
+
+
+def test_static_files_and_security_headers(console):
+    client = console[0](auth=False)
+    page = client.get("/")
+    assert page.status_code == 200
+    assert '<script src="/static/app.js">' in page.text
+    assert 'href="/static/app.css"' in page.text
+    assert "<style>" not in page.text
+    assert " style=" not in page.text
+    assert "<script>" not in page.text
+    assert client.get("/static/index.html").text == page.text
+    js = client.get("/static/app.js")
+    css = client.get("/static/app.css")
+    assert js.status_code == css.status_code == 200
+    assert "addEventListener" in js.text
+    assert "#filters" in css.text
+    missing = client.get("/static/missing")
+    assert missing.status_code == 404
+    denied = client.post("/api/console/recall", json={"query": "one"})
+    assert denied.status_code == 403
+    for response in (page, js, css, missing, denied, client.get("/healthz")):
+        assert response.headers["Content-Security-Policy"] == (
+            "default-src 'self'; img-src 'self' data:; style-src 'self'; "
+            "script-src 'self'; connect-src 'self'; frame-ancestors 'none'; "
+            "base-uri 'none'; form-action 'self'"
+        )
+        assert response.headers["X-Frame-Options"] == "DENY"
+        assert response.headers["Referrer-Policy"] == "no-referrer"
+        assert response.headers["X-Content-Type-Options"] == "nosniff"
+
+
+@pytest.mark.parametrize("path", ["/docs", "/redoc", "/docs/oauth2-redirect", "/openapi.json"])
+def test_documentation_security_headers(console, path):
+    response = console[0]().get(path)
+    assert response.status_code == 200
+    assert "Content-Security-Policy" not in response.headers
+    assert "X-Frame-Options" not in response.headers
+    assert response.headers["Referrer-Policy"] == "no-referrer"
+    assert response.headers["X-Content-Type-Options"] == "nosniff"
+
+
+@pytest.mark.parametrize(("method", "path", "kwargs"), [
+    ("POST", "recall", {"json": {"query": "one"}}),
+    ("POST", "answer", {"json": {"query": "one"}}),
+    ("GET", "memory/1", {}),
+    ("POST", "memory/1/invalidate", {}),
+    ("DELETE", "memory/1", {}),
+    ("POST", "feedback", {"json": {"hit_id": "1", "signal": "useful"}}),
+])
+def test_console_requires_admin(console, monkeypatch, method, path, kwargs):
+    make_client, _, _, reader = console
+    build = Mock(side_effect=AssertionError("backend should stay lazy"))
+    monkeypatch.setattr(inspector, "build_app", build)
+    endpoint = "/api/console/" + path
+    assert make_client(auth=False).request(method, endpoint, **kwargs).status_code == 403
+    client = make_client()
+    assert client.request(method, endpoint, **kwargs).status_code == 401
+    assert client.request(method, endpoint, headers=reader, **kwargs).status_code == 403
+    build.assert_not_called()
+
+
+def test_console_recall_trace_validity_and_no_recording(console, monkeypatch):
+    make_client, _, admin, _ = console
+    access = Mock()
+    learning = Mock()
+    monkeypatch.setattr(server, "record_access", access)
+    monkeypatch.setattr(server, "record_recall_events", learning)
+    reranker = SimpleNamespace(rerank=lambda query, results: list(reversed(results)))
+    monkeypatch.setattr(server, "build_decisions_reranker", lambda *args: reranker)
+    client = make_client(reranker_backend="decisions")
+    route = "/api/console/recall"
+    response = client.post(route, headers=admin, json={"query": "memory", "compare": True})
+    assert response.status_code == 200
+    body = response.json()
+    assert body["trace"]["retrievers"]
+    assert body["degraded"] == body["trace"]["degraded"]
+    assert body["notes"] == body["trace"]["notes"]
+    assert {row["id"] for row in body["results"]} == {"1"}
+    assert {row["id"] for row in body["without_reranker"]} == {"1"}
+    with_stale = client.post(
+        route, headers=admin,
+        json={"query": "memory", "include_invalidated": True, "compare": True},
+    ).json()
+    ranked = [row["id"] for row in with_stale["results"]]
+    baseline = [row["id"] for row in with_stale["without_reranker"]]
+    assert set(ranked) == {"1", "2"}
+    assert ranked == baseline[::-1]
+    assert ranked != baseline
+    access.assert_not_called()
+    learning.assert_not_called()
+
+
+def test_console_recall_compare_reports_baseline_degradation_and_notes(console, monkeypatch):
+    make_client, _, admin, _ = console
+    recall = AsyncMock(side_effect=[
+        server.RecallResponse(query="memory", results=[], degraded=["reranker:fallback"]),
+        server.RecallResponse(
+            query="memory",
+            results=[],
+            degraded=["retriever:bm25:failed", "temporal:no_parse"],
+            notes=["temporal:no_parse"],
+        ),
+    ])
+    monkeypatch.setattr(
+        inspector, "build_app", lambda cfg: SimpleNamespace(
+            state=SimpleNamespace(console=SimpleNamespace(recall=recall)),
+        ),
+    )
+    response = make_client().post(
+        "/api/console/recall", headers=admin, json={"query": "memory", "compare": True},
+    )
+    assert response.status_code == 200
+    body = response.json()
+    assert body["without_reranker_degraded"] == ["retriever:bm25:failed", "temporal:no_parse"]
+    assert body["without_reranker_notes"] == ["temporal:no_parse"]
+
+
+def test_console_memory_lookup_and_lifecycle_audit_without_recall_backend(console, monkeypatch):
+    make_client, admin_id, admin, _ = console
+    # Force the lazy _get_console backend construction to fail if requested.
+    build = Mock(side_effect=RuntimeError("embedding credentials unavailable"))
+    monkeypatch.setattr(inspector, "build_app", build)
+    client = make_client()
+    path = "/api/console/memory/003"
+    assert client.get(path, params={"tenant": "alpha"}, headers=admin).status_code == 404
+    assert client.delete(path, params={"tenant": "alpha"}, headers=admin).json()["deleted"] == 0
+    scope = {"tenant": "beta"}
+    record = client.get(path, params=scope, headers=admin).json()
+    assert record["id"] == "3"
+    assert record["text"] == "beta one"
+    assert record["payload"]["text"] == "beta one"
+    assert record["graph_facts"] == []
+    assert record["graph_lookup_available"] is False
+    assert record["invalidated_at"] is None
+    response = client.post(
+        path + "/invalidate", params=scope, headers=admin,
+        json={"valid_until": "2025-01-01"},
+    )
+    assert response.status_code == 200 and response.json()["invalidated"] == 1
+    record = client.get(path, params=scope, headers=admin).json()
+    assert record["invalidated_at"]
+    assert record["valid_until"] == "2025-01-01"
+    response = client.delete(path, params=scope, headers=admin)
+    assert response.status_code == 200 and response.json()["deleted"] == 1
+    assert client.get(path, params=scope, headers=admin).status_code == 404
+    events = client.get("/api/audit", headers=admin).json()["events"]
+    assert [(e["action"], e["tenant"], e["actor"]) for e in events] == [
+        ("memory.delete", "alpha", f"key:{admin_id}"),
+        ("memory.invalidate", "beta", f"key:{admin_id}"),
+        ("memory.delete", "beta", f"key:{admin_id}"),
+    ]
+    assert [e["details"]["id"] for e in events] == [3, 3, 3]
+    assert all(e["outcome"] == "success" for e in events)
+    build.assert_not_called()
+
+
+def test_console_memory_large_id_without_recall_backend(console, monkeypatch):
+    make_client, _, admin, _ = console
+    point_id = 2**53 + 1
+    store = inspector.VectorStore()
+    store.upsert(
+        point_id, [1.0, 0.0, 0.0, 0.0],
+        {"content": "custom text", "text": "legacy text"}, tenant="alpha",
+    )
+    store.upsert(4, [1.0, 0.0, 0.0, 0.0], {"text": "fallback text"}, tenant="alpha")
+    build = Mock(side_effect=AssertionError("memory lookup should use the inspector store"))
+    monkeypatch.setattr(inspector, "build_app", build)
+    client = make_client(text_key="content")
+    response = client.get(f"/api/console/memory/{point_id}", headers=admin)
+    assert response.status_code == 200
+    assert response.json()["id"] == str(point_id)
+    assert response.json()["text"] == "custom text"
+    assert client.get("/api/console/memory/4", headers=admin).json()["text"] == "fallback text"
+    build.assert_not_called()
+
+
+def test_console_mutations_use_default_tenant(console, monkeypatch):
+    make_client, admin_id, admin, _ = console
+    feedback = Mock(wraps=server.apply_feedback)
+    monkeypatch.setattr(server, "apply_feedback", feedback)
+    client = make_client()
+    assert client.post("/api/console/memory/1/invalidate", headers=admin).json()["invalidated"] == 1
+    assert client.delete("/api/console/memory/1", headers=admin).json()["deleted"] == 1
+    for scope, tenant in [({}, "alpha"), ({"tenant": "beta"}, "beta")]:
+        response = client.post(
+            "/api/console/feedback", headers=admin,
+            json={"hit_id": "003", "signal": "useful", **scope},
+        )
+        assert response.status_code == 200
+        assert response.json()["hit_id"] == "3"
+        assert feedback.call_args.kwargs["tenant"] == tenant
+    events = client.get("/api/audit", headers=admin).json()["events"]
+    for event, tenant in zip(events[-2:], ["alpha", "beta"], strict=True):
+        assert event["action"] == "memory.feedback"
+        assert event["actor"] == f"key:{admin_id}"
+        assert event["tenant"] == tenant
+        assert event["outcome"] == "success"
+        assert event["details"] == {"hit_id": 3, "signal": "useful"}
+
+
+@pytest.mark.parametrize(("method", "path", "body", "action"), [
+    ("GET", "memory/1", None, None),
+    ("POST", "memory/1/invalidate", None, "memory.invalidate"),
+    ("DELETE", "memory/1", None, "memory.delete"),
+    ("POST", "feedback", {"hit_id": "1", "signal": "useful"}, "memory.feedback"),
+])
+def test_console_requires_tenant(console, monkeypatch, method, path, body, action):
+    make_client, admin_id, admin, _ = console
+    build = Mock(side_effect=AssertionError("missing tenant must fail before backend construction"))
+    monkeypatch.setattr(inspector, "build_app", build)
+    client = make_client(default_tenant=None)
+    response = client.request(method, f"/api/console/{path}", headers=admin, json=body)
+    assert response.status_code == 400
+    assert response.json() == {"detail": "tenant is required"}
+    build.assert_not_called()
+    events = client.get("/api/audit", headers=admin).json()["events"]
+    if action is None:
+        assert events == []
+    else:
+        event, = events
+        assert (event["action"], event["outcome"], event["tenant"], event["actor"]) == (
+            action, "error", None, f"key:{admin_id}",
+        )
+
+
+@pytest.mark.parametrize(("method", "path", "body", "operation", "action", "details"), [
+    ("POST", "memory/001/invalidate", None, "invalidate", "memory.invalidate", {"id": 1}),
+    ("DELETE", "memory/001", None, "delete_points", "memory.delete", {"id": 1}),
+    (
+        "POST", "feedback", {"hit_id": "001", "signal": "clicked"},
+        "apply_feedback", "memory.feedback", {"hit_id": 1, "signal": "clicked"},
+    ),
+])
+def test_console_audits_backend_errors(
+    console, monkeypatch, method, path, body, operation, action, details,
+):
+    make_client, admin_id, admin, _ = console
+    target = server if operation == "apply_feedback" else inspector.VectorStore()
+    monkeypatch.setattr(target, operation, Mock(side_effect=RuntimeError("backend failed")))
+    client = make_client()
+    response = client.request(method, f"/api/console/{path}", headers=admin, json=body)
+    assert response.status_code == 500
+    event, = client.get("/api/audit", headers=admin).json()["events"]
+    assert (event["action"], event["outcome"], event["tenant"], event["actor"]) == (
+        action, "error", "alpha", f"key:{admin_id}",
+    )
+    assert event["details"] == details
+
+
+def test_console_answer_does_not_record(console, monkeypatch):
+    make_client, _, admin, _ = console
+    access = Mock()
+    learning = Mock()
+    generate = Mock(return_value=SimpleNamespace(text="A generated answer"))
+    monkeypatch.setattr(server, "record_access", access)
+    monkeypatch.setattr(server, "record_recall_events", learning)
+    monkeypatch.setattr(server, "get_llm", lambda *args, **kwargs: object())
+    monkeypatch.setattr(server, "AnswerGenerator", lambda **kwargs: SimpleNamespace(generate=generate))
+    monkeypatch.setattr(server, "build_decisions_reranker", lambda *args: SimpleNamespace(
+        rerank=lambda query, results: results,
+    ))
+    response = make_client(llm_name="ollama", reranker_backend="decisions").post(
+        "/api/console/answer", headers=admin, json={"query": "one"},
+    )
+    assert response.status_code == 200
+    assert response.json()["answer"] == "A generated answer"
+    assert [hit["id"] for hit in response.json()["memories"]] == ["1"]
+    generate.assert_called_once()
+    access.assert_not_called()
+    learning.assert_not_called()
+
+
+def test_console_answer_unavailable(console):
+    make_client, _, admin, _ = console
+    response = make_client().post("/api/console/answer", headers=admin, json={"query": "one"})
+    assert response.status_code == 501
