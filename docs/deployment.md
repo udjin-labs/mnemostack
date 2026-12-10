@@ -601,7 +601,31 @@ For multi-tenant use, `mcp-serve --auth` runs the process as one authenticated t
 
 `mnemostack inspect` serves a small **read-only** operator console (default `127.0.0.1:8100`) for browsing tenants, per-tenant size, records, and dependency reachability. It never writes to the data, so it's safe to point at production — but it exposes memory contents, so bind it to a trusted interface (localhost or a proxy).
 
-`mnemostack inspect --auth` turns it into a **tenant-administration console**: every `/api` call then requires an **admin**-scoped service key, and management panels appear for issuing/revoking service keys (a new key's plaintext is shown once) and setting/removing quotas. Auth is by header (no cookies, so no CSRF); revoking the last admin key is refused so the console can't lock itself out. Because it now exposes key metadata and mutation, keep it on a trusted interface / behind TLS. Without `--auth` the management endpoints return `403` and the console stays the read-only browser.
+`mnemostack inspect --auth` turns it into a **tenant-administration console**. Every `/api` call requires an **admin**-scoped service key sent by header. The management panels issue and revoke keys and set quotas. The last admin key is protected from revocation. For file-backed keys, `GET /api/keys` includes the last successful verification time in UTC, updated at most once per minute per key. `POST /api/console/tenants` accepts `tenant`, `scopes`, optional `label`, and optional `max_points`, `max_rps`, and `burst`. It returns the plaintext key once and returns `409` if the tenant already has keys. Keep the console on a trusted interface behind TLS. Without `--auth` management endpoints return `403`.
+
+With `--auth`, `POST /api/console/jobs` starts a background job with `kind` and `options`. Supported kinds are `text_index`, `payload_index` (requires `field` and `schema`), `sparse_backfill`, and `snapshot`. Set `options.collection` to target a different collection. A second active job for the same collection returns `409`. `GET /api/console/jobs` lists the latest 50 jobs, and `POST /api/console/jobs/{id}/cancel` requests cancellation of sparse backfills between batches. Index and snapshot jobs return `409` on cancellation requests. Job state lives at `MNEMOSTACK_JOBS_FILE`, defaulting to `jobs.sqlite` next to the audit file or `~/.local/state/mnemostack/jobs.sqlite`. Use a separate job file for each inspector process. On restart, unfinished jobs are marked failed. Starts, accepted cancellation requests, and outcomes are recorded when auditing is enabled.
+
+Memory lookup, invalidation, deletion, and feedback require an explicit tenant or a configured default tenant. Invalidation, deletion, and feedback record their outcomes as `memory.invalidate`, `memory.delete`, and `memory.feedback` when auditing is enabled.
+
+`inspect` and `serve` resolve the learning-state file in the same order. An explicit `--state-path` takes precedence over `MNEMOSTACK_STATE_PATH`, followed by the built-in default. If `serve` uses a custom path, use the same path for `inspect` so console feedback reaches that deployment's learning state.
+
+Set `MNEMOSTACK_STATS_FILE=/var/lib/mnemostack/stats.sqlite` on the HTTP and MCP servers to enable a shared SQLite rollup, and set the same path on the inspector to read it. The servers store UTC hourly search and degraded-search counts, degraded tag counts, latency histograms, and embedded character counts by tenant. Writes prune buckets older than 90 days. The rollup stores no memory text or queries. The admin-only `GET /api/console/overview` opens the database read-only and reports history for the last 24, 168, or 720 hourly buckets. The overview includes `history_error` if it cannot read the database. Set `MNEMOSTACK_EMBED_PRICE_PER_MTOK` on the inspector to estimate embedding cost at four characters per token. Latency estimates use histogram bucket upper bounds and cap at 6,400 ms.
+
+On POSIX, new stats databases and SQLite sidecars use mode `0640` or tighter,
+and directories created for the database use `0750` or tighter. Run all
+writers under the same OS account and give it write access to the stats
+directory. To share live stats with a separate inspector account, provision
+a dedicated shared group and a setgid stats directory so the database and
+sidecars inherit the group. Give the inspector read access to the database
+and sidecars and directory traversal access. Read-only WAL access requires
+the sidecars to be readable when present, or a writable directory so SQLite
+can create them. Use the same OS account for reliable live access across
+writer restarts, or point the inspector at a consistent SQLite backup in a
+directory it can write to. Existing installations can adjust ownership and
+permissions on the database and stats directory during maintenance.
+
+
+With `--auth`, admin keys can also call `/api/console/recall` for traced recall without recording access or learning state. Set `compare: true` to also get the `without_reranker` result list and its `without_reranker_degraded` and `without_reranker_notes` fields. `/api/console/answer` uses the same query scope and returns HTTP 501 when the LLM is unavailable. Both accept an optional `tenant` and otherwise use the server's default scope. `GET /api/console/memory/{id}` returns the payload and validity fields. Use `POST /api/console/memory/{id}/invalidate` or `DELETE /api/console/memory/{id}` with a `tenant` query parameter or a configured default tenant. Both operations are audited when `MNEMOSTACK_AUDIT_FILE` is set. `POST /api/console/feedback` submits feedback using the tenant in the request body or the configured default. `inspect` takes the same recall flags as `serve`. Its `--memgraph-uri` defaults to the configured graph URI and leaves graph disabled when no URI is configured. Record lookup, browsing, invalidation, and deletion need only Qdrant.
 
 ### `GEMINI_API_KEY` handling
 
@@ -981,27 +1005,79 @@ image: qdrant/qdrant:v1.20.0  # match your qdrant-client: same major, minor with
 
 Read Qdrant release notes before upgrading. Test snapshots and collection compatibility on staging.
 
-### Re-indexing when changing embedding model
+### Changing the embedding provider
 
-Changing the embedding model changes vector dimensions and vector geometry. Existing vectors are not compatible with queries embedded by a different model.
+Re-embedding copies the stored text into a new Qdrant collection using the new
+provider. The copy preserves point IDs, tenant ownership, validity metadata,
+indexes, replication factor, write consistency factor, and shard count. Use a
+fresh physical collection name for each embedding space.
+Run the same command with the same provider and model to resume an interrupted
+copy. After copying, the migration reconciles the two collections by point ID.
+It deletes stale target points, embeds new or changed text, and replaces
+payloads when only their metadata changed. The CLI result and inspector job
+message report those counts. Pause source writes during the final run through
+cutover if you need an exact match. Qdrant scrolls can observe writes between
+pages.
 
-Safe migration pattern:
+On the same host, the CLI and inspector allow one active re-embed per physical
+target when their jobs files are in the same directory. Each target has its
+own lock file in that directory. Runs on different hosts are not coordinated.
 
-1. Pick a new collection name, for example `production-memory-v2`.
-2. Index the same source corpus with the new model.
-3. Run side-by-side recall quality checks.
-4. Switch Mnemostack to the new collection.
-5. Keep the old collection until rollback is no longer needed.
-
-Example:
+Estimate the work without calling an embedding provider, then copy and compare.
+The estimate uses four stored characters per token. Price is in your currency
+per million tokens and time is based on the supplied tokens per minute. For
+compare, keep the CLI's configured provider and model set to those of the
+source. The explicit provider flags select the target embedding configuration.
 
 ```bash
-mnemostack index ./corpus \
-  --provider gemini \
-  --embedding-model gemini-embedding-001 \
-  --collection production-memory-v2 \
-  --qdrant http://localhost:6333
+mnemostack reembed estimate --source production-memory \
+  --price-per-mtok 0.10 --tokens-per-minute 100000
+mnemostack reembed run --source production-memory --target production-memory-v2 \
+  --provider ollama --embedding-model nomic-embed-text --batch-size 64
+mnemostack reembed compare --source production-memory --target production-memory-v2 \
+  --provider ollama --embedding-model nomic-embed-text \
+  "What have we decided about backups?" "Who owns the release process?"
 ```
+
+For a deployment currently configured with a physical collection name, create
+a distinct alias pointing to that collection. Set the deployment's collection
+(for example, `MNEMOSTACK_COLLECTION`) to the alias and restart the serving
+processes with their existing embedding settings.
+
+```bash
+mnemostack alias set production-memory-live production-memory
+mnemostack alias show
+```
+
+At cutover, pause serving and ingestion while you point the alias to the
+new collection and update the deployment to use the target provider, model,
+and endpoint. Restart the serving processes with those settings before
+resuming traffic. The alias update is atomic in Qdrant. A provider change that
+changes vector dimensions normally needs only `--allow-dimension-change`.
+The target must have completed with zero points skipped for unusable text.
+Rerun older migrations to reconcile the target and record the skipped count before cutover. Reserve
+`--allow-incomplete` for emergencies where you accept an incomplete target.
+
+```bash
+mnemostack alias set production-memory-live production-memory-v2 --allow-dimension-change
+```
+
+For rollback, pause traffic, switch the alias back to `production-memory`,
+and restart with the original embedding settings. Both physical collections
+are kept. Writes made after cutover stay in the collection that received them
+and need reconciliation if you roll back.
+
+```bash
+mnemostack alias set production-memory-live production-memory --allow-dimension-change
+```
+
+The admin inspector APIs under `inspect --auth` can estimate, compare up to
+20 questions, and list or set aliases. The alias API accepts the optional
+booleans `allow_dimension_change` and `allow_incomplete`. Submit a `reembed`
+job with `target`,
+`provider`, and optional `model` and `host` options. It uses the inspector's
+configured collection as its source and supports progress and cancellation
+between batches.
 
 ### Rollback
 

@@ -50,6 +50,7 @@ def _mini_store() -> VectorStore:
 def _admin_client(monkeypatch, tmp_path):
     """Inspector under --auth with real key/quota stores.
     Returns (client, admin_key, admin_id, read_key)."""
+    monkeypatch.setenv("MNEMOSTACK_JOBS_FILE", str(tmp_path / "jobs.sqlite"))
     store = _mini_store()
     monkeypatch.setattr(insp, "VectorStore", lambda **_: store)
     monkeypatch.setattr(insp, "_make_probe_client", lambda *a, **k: store.client)
@@ -184,4 +185,4 @@ def test_inspector_audit_tail_scope(monkeypatch, tmp_path, audit_file):
     d = c.get("/api/audit?limit=2", headers=_hdr(admin_key)).json()
     assert d["complete"] is False
     assert [e["tenant"] for e in d["events"]] == ["98", "99"]
-    assert "earlier lines not checked" in insp.INSPECTOR_HTML
+    assert "earlier lines not checked" in c.get("/static/app.js").text

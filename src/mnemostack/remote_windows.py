@@ -53,6 +53,7 @@ from mnemostack.ingest import (
 from mnemostack.ingest_policy import IngestPolicyError, SecretPolicy
 from mnemostack.observability.recorder import counter
 from mnemostack.quotas import QuotaExceededError, enforce_points_quota
+from mnemostack.stats import HourlyStats, stats_file_from_env
 from mnemostack.vector.patch import PayloadPatch
 from mnemostack.vector.qdrant import TENANT_ID_KEY
 
@@ -288,6 +289,7 @@ def sync_source_windows(
     separator: str = DEFAULT_WINDOW_SEPARATOR,
     dry_run: bool = False,
     secret_policy: str = "off",
+    rollup: HourlyStats | None = None,
 ) -> WindowSync:
     """Bring the remote-built windows of one source in line with its memories.
 
@@ -353,7 +355,7 @@ def sync_source_windows(
     if planned:
         _create(
             store, embedding, source, bases, planned, result,
-            tenant=tenant, max_points=max_points, secret_policy=secret_policy,
+            tenant=tenant, max_points=max_points, secret_policy=secret_policy, rollup=rollup,
         )
     return result
 
@@ -457,6 +459,7 @@ def _create(
     tenant: str | None,
     max_points: int | None,
     secret_policy: str,
+    rollup: HourlyStats | None,
 ) -> None:
     tkw: dict[str, Any] = {"tenant": tenant} if tenant is not None else {}
     items = [item for _wid, item in planned]
@@ -489,17 +492,20 @@ def _create(
     try:
         # `_flush`, not `ingest`: the ids are those of the window id space.
         for start in range(0, len(planned), ingestor.batch_size):
-            ingestor._flush(list(planned[start : start + ingestor.batch_size]), stats)
+            batch = planned[start : start + ingestor.batch_size]
+            batch_items = [item for _, item in batch]
+            try:
+                ingestor._flush(batch, stats)
+            except Exception as exc:
+                if not isinstance(exc, EmbeddingSpaceError):
+                    _meter(tenant, batch_items, rollup)
+                raise
+            _meter(tenant, batch_items, rollup)
     except QuotaExceededError:
         result.complete, result.reason = False, "quota"
-        _meter(tenant, items)
         return
-    except Exception as exc:
-        if not isinstance(exc, EmbeddingSpaceError):
-            _meter(tenant, items)  # the provider was called; see ingest._meter_spend
-        raise
-    _meter(tenant, items)
-    result.created = len(stats.ids)
+    finally:
+        result.created = len(stats.ids)
     if result.created < len(items):
         result.complete, result.reason = False, "embedding"
     # A writer in another process may have changed the source between the
@@ -508,13 +514,18 @@ def _create(
     result.removed += after.removed
 
 
-def _meter(tenant: str | None, items: list[IngestItem]) -> None:
+def _meter(
+    tenant: str | None, items: list[IngestItem], rollup: HourlyStats | None = None,
+) -> None:
+    chars = sum(len(item.text) for item in items)
+    embedding_rollup = rollup if rollup is not None else HourlyStats(stats_file_from_env())
+    embedding_rollup.record_embedding(tenant, chars)
     if tenant is None:
         return
     counter("mnemostack.tenant.embedded_chunks", len(items), labels={"tenant": tenant})
     counter(
         "mnemostack.tenant.embedded_chars",
-        sum(len(item.text) for item in items),
+        chars,
         labels={"tenant": tenant},
     )
 
@@ -530,6 +541,7 @@ def sync_written(
     max_points: int | None,
     text_key: str,
     secret_policy: str = "off",
+    rollup: HourlyStats | None = None,
 ) -> WindowSync:
     """Window step of one remote write. Never raises: the memories of the
     request are already stored, and a window failure must not report them
@@ -547,7 +559,7 @@ def sync_written(
                 sync_source_windows(
                     store, source, tenant=tenant, window_size=window_size, mode="write",
                     embedding=embedding, focus_ids=ids, max_points=max_points, text_key=text_key,
-                    secret_policy=secret_policy,
+                    secret_policy=secret_policy, rollup=rollup,
                 )
             )
         except Exception:  # noqa: BLE001 — see docstring

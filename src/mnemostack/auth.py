@@ -18,6 +18,7 @@ MCP surfaces (auth middleware, default-deny) is a separate step.
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import hmac
 import json
@@ -25,11 +26,13 @@ import logging
 import os
 import secrets
 import tempfile
-from collections.abc import Iterator
+import threading
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
+from time import monotonic
 from typing import Any, Protocol
 
 log = logging.getLogger(__name__)
@@ -37,6 +40,7 @@ log = logging.getLogger(__name__)
 
 class KeyStoreError(RuntimeError):
     """The key store is unreadable/corrupt — management ops surface this loudly."""
+
 
 #: The full set of scopes. ``admin`` is a superset (see ``Principal.can``).
 SCOPES = frozenset({"read", "write", "admin"})
@@ -182,10 +186,14 @@ def make_key_store(keys_file: str | Path | None = None) -> KeyStore:
     )
 
 
+class TenantHasKeysError(ValueError):
+    """The tenant already has a service key."""
+
+
 class FileKeyStore:
     """A KeyStore backed by a JSON file of hashed key records.
 
-    Record shape: ``{id, hash, tenant, scopes, label, created_at}``. The ``id``
+    Record shape: ``{id, hash, tenant, scopes, label, created_at, last_used_at}``. The ``id``
     is a public, non-secret handle for listing/revoking; ``hash`` is the SHA-256
     of the plaintext key. Reads reload the file so revocations take effect
     on the next lookup; writes are atomic (temp + replace).
@@ -195,6 +203,9 @@ class FileKeyStore:
 
     def __init__(self, path: str | Path | None = None):
         self.path = Path(path) if path is not None else default_keys_path()
+        self._last_used_lock = threading.Lock()
+        self.usage_path = self.path.with_name(self.path.name + ".usage.json")
+        self._last_used_attempts: dict[str, float] = {}
 
     # ---- persistence ----
 
@@ -264,11 +275,11 @@ class FileKeyStore:
             log.warning("could not set 0600 permissions on %s: %s", self.path, e)
 
     @contextmanager
-    def _locked(self) -> Iterator[None]:
-        """Advisory exclusive lock around a load-modify-save (POSIX flock).
+    def _locked(self, *, blocking: bool = True) -> Iterator[None]:
+        """Advisory exclusive lock around a load-modify-save.
 
         Serializes concurrent issue()/revoke() so a lost write can't silently
-        drop a just-issued key. Best-effort: a no-op where flock is unavailable.
+        drop a just-issued key.
         """
         try:
             self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -276,24 +287,31 @@ class FileKeyStore:
             raise KeyStoreError(
                 f"cannot create key store directory {self.path.parent}: {e}"
             ) from e
-        try:
-            import fcntl
-        except ImportError:  # pragma: no cover - non-POSIX
-            yield
-            return
+        if blocking:
+            try:
+                import fcntl
+            except ImportError:  # non-POSIX
+                yield
+                return
         lock_path = self.path.with_suffix(self.path.suffix + ".lock")
         try:
             fd = os.open(str(lock_path), os.O_WRONLY | os.O_CREAT, 0o600)
         except OSError as e:
             raise KeyStoreError(f"cannot open key store lock {lock_path}: {e}") from e
         try:
-            fcntl.flock(fd, fcntl.LOCK_EX)
+            if blocking:
+                fcntl.flock(fd, fcntl.LOCK_EX)
+            else:
+                from mnemostack.jobs import _lock_file
+
+                try:
+                    _lock_file(fd)
+                except OSError as e:
+                    if e.errno in {errno.EACCES, errno.EAGAIN, errno.EDEADLK}:
+                        raise BlockingIOError("key usage lock busy") from e
+                    raise
             yield
         finally:
-            try:
-                fcntl.flock(fd, fcntl.LOCK_UN)
-            except OSError:
-                pass
             os.close(fd)
 
     # ---- KeyStore ----
@@ -333,6 +351,8 @@ class FileKeyStore:
                 except (ValueError, TypeError):
                     return None
                 rec_id = rec.get("id")
+                if isinstance(rec_id, str) and rec_id:
+                    self._record_last_used(rec_id)
                 return Principal(
                     tenant=tenant,
                     scopes=scopes,
@@ -340,15 +360,84 @@ class FileKeyStore:
                 )
         return None
 
+    def _load_usage(self) -> dict[str, str]:
+        try:
+            with self.usage_path.open(encoding="utf-8") as f:
+                data = json.load(f)
+        except (OSError, ValueError):
+            return {}
+        if not isinstance(data, dict):
+            return {}
+        return {key: value for key, value in data.items() if isinstance(value, str)}
+
+    def _save_usage(self, usage: dict[str, str]) -> None:
+        fd, name = tempfile.mkstemp(
+            dir=self.usage_path.parent, prefix=self.usage_path.name + ".", suffix=".tmp",
+        )
+        tmp = Path(name)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(usage, f)
+            os.replace(tmp, self.usage_path)
+        finally:
+            tmp.unlink(missing_ok=True)
+
+    def _record_last_used(self, key_id: str) -> None:
+        if not self._last_used_lock.acquire(blocking=False):
+            return
+        try:
+            now = monotonic()
+            if now - self._last_used_attempts.get(key_id, -float("inf")) < 60:
+                return
+            self._last_used_attempts = {
+                key: when for key, when in self._last_used_attempts.items() if now - when < 60
+            }
+            with self._locked(blocking=False):
+                self._last_used_attempts[key_id] = now
+                usage = self._load_usage()
+                used_at = datetime.now(timezone.utc)
+                previous = usage.get(key_id)
+                if previous is not None:
+                    try:
+                        elapsed = (used_at - datetime.fromisoformat(previous)).total_seconds()
+                    except (ValueError, TypeError):
+                        pass
+                    else:
+                        if 0 <= elapsed < 60:
+                            self._last_used_attempts[key_id] = now - elapsed
+                            return
+                active_ids = {r["id"] for r in self._load() if isinstance(r.get("id"), str)}
+                if key_id not in active_ids:
+                    return
+                usage = {key: value for key, value in usage.items() if key in active_ids}
+                usage[key_id] = used_at.isoformat()
+                self._save_usage(usage)
+        except BlockingIOError:
+            pass
+        except Exception as e:  # noqa: BLE001 — usage tracking must never deny a verified key
+            log.warning("could not record key usage in %s: %s", self.usage_path, e)
+        finally:
+            self._last_used_lock.release()
+
     # ---- management ----
 
     def issue(
-        self, tenant: str, scopes: list[str] | str, label: str = ""
+        self,
+        tenant: str,
+        scopes: list[str] | str,
+        label: str = "",
+        *,
+        new_tenant: bool = False,
+        before_save: Callable[[], None] | None = None,
+        save_with: Callable[[Callable[[], None]], None] | None = None,
     ) -> tuple[str, str]:
         """Create a key for a tenant. Returns (key_id, plaintext_key).
 
         The plaintext is returned ONCE and never stored — only its hash is
         persisted. Show it to the operator immediately; it can't be recovered.
+
+        New-tenant provisioning checks for existing keys under the write lock
+        and lets the caller apply a quota before the new credential becomes usable.
         """
         if not isinstance(tenant, str) or not tenant.strip():
             raise ValueError("tenant is required (a blank tenant is not a tenant)")
@@ -356,6 +445,8 @@ class FileKeyStore:
         key = _KEY_PREFIX + secrets.token_urlsafe(24)
         with self._locked():
             records = self._load()
+            if new_tenant and any(r.get("tenant") == tenant for r in records):
+                raise TenantHasKeysError("tenant already has keys")
             # Guarantee a unique public id so revoke() can never remove a second,
             # unrelated key (possibly another tenant's) that shares an id.
             existing = {r.get("id") for r in records}
@@ -372,7 +463,12 @@ class FileKeyStore:
                     "created_at": datetime.now(timezone.utc).isoformat(),
                 }
             )
-            self._save(records)
+            if before_save is not None:
+                before_save()
+            if save_with is None:
+                self._save(records)
+            else:
+                save_with(lambda: self._save(records))
         return key_id, key
 
     def revoke(self, key_id: str) -> bool:
@@ -470,6 +566,7 @@ class FileKeyStore:
         (a non-string tenant, a scopes list with non-strings) can't crash the CLI
         formatter — the record still lists by id so an operator can revoke it.
         """
+        usage = self._load_usage()
         out: list[dict[str, Any]] = []
         for r in sorted(self._load(), key=lambda r: str(r.get("created_at", ""))):
             scopes = r.get("scopes")
@@ -480,6 +577,9 @@ class FileKeyStore:
                     "scopes": [str(s) for s in scopes] if isinstance(scopes, list) else [],
                     "label": str(r.get("label", "")),
                     "created_at": str(r.get("created_at", "")),
+                    "last_used_at": usage.get(str(r.get("id", ""))) or (
+                        r["last_used_at"] if isinstance(r.get("last_used_at"), str) else None
+                    ),
                 }
             )
         return out

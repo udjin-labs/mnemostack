@@ -67,6 +67,12 @@ def test_index_serves_html(client):
     assert "read-only" in r.text
 
 
+def test_console_cache_control(client):
+    assert client.get("/").headers["Cache-Control"] == "no-cache"
+    assert client.get("/static/app.js").headers["Cache-Control"] == "no-cache"
+    assert "Cache-Control" not in client.get("/api/tenants").headers
+
+
 def test_healthz(client):
     r = client.get("/healthz")
     assert r.status_code == 200 and r.json()["status"] == "ok"
@@ -137,11 +143,12 @@ def test_records_bad_filter_shape_returns_clean_error_not_500(client):
     assert "error" in r.json()
 
 
-def test_console_escapes_attribute_context():
-    # The inline console must escape quotes (data-id lives in an HTML attribute)
+def test_console_escapes_attribute_context(client):
+    # The console must escape quotes (data-id lives in an HTML attribute)
     # so a non-hash record id can't break out into an XSS vector.
-    assert "&quot;" in insp.INSPECTOR_HTML
-    assert '[<&>"\']' in insp.INSPECTOR_HTML
+    js = client.get("/static/app.js").text
+    assert "&quot;" in js
+    assert '[<&>"\']' in js
 
 
 def test_browse_works_without_embedding_provider(monkeypatch):
@@ -209,11 +216,9 @@ def test_records_returns_clean_error_on_bad_filter(client):
     assert d.get("error")
 
 
-def test_inspector_html_has_manual_tenant_and_larger_limit():
-    from mnemostack.inspector import INSPECTOR_HTML
-
-    assert 'id="tenant-manual"' in INSPECTOR_HTML  # inspect any tenant, not just page 1
-    assert "/api/tenants?limit=1000" in INSPECTOR_HTML
+def test_inspector_html_has_manual_tenant_and_larger_limit(client):
+    assert 'id="tenant-manual"' in client.get("/").text
+    assert "/api/tenants?limit=1000" in client.get("/static/app.js").text
 
 
 def test_cmd_inspect_wires_graph_timeout_to_probe(monkeypatch):
@@ -341,6 +346,7 @@ def _admin_client(monkeypatch, tmp_path):
     Returns (client, admin_key, read_key, keys_file, quotas_file)."""
     from mnemostack.auth import FileKeyStore
 
+    monkeypatch.setenv("MNEMOSTACK_JOBS_FILE", str(tmp_path / "jobs.sqlite"))
     store = _seeded_store()
     monkeypatch.setattr(insp, "get_provider", lambda *a, **k: _FakeProvider())
     monkeypatch.setattr(insp, "VectorStore", lambda **_: store)
@@ -516,6 +522,7 @@ class _VerifyOnlyStore:
 def _external_admin_client(monkeypatch, tmp_path):
     from mnemostack.auth import SCOPES, Principal
 
+    monkeypatch.setenv("MNEMOSTACK_JOBS_FILE", str(tmp_path / "jobs.sqlite"))
     store = _seeded_store()
     monkeypatch.setattr(insp, "get_provider", lambda *a, **k: _FakeProvider())
     monkeypatch.setattr(insp, "VectorStore", lambda **_: store)

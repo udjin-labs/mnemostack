@@ -14,7 +14,7 @@ from mnemostack.server import _env_bool
 
 
 def _config_argument(name):
-    tree = ast.parse(inspect.getsource(cli.cmd_serve))
+    tree = ast.parse(inspect.getsource(cli._server_config_from_args))
     call = next(n for n in ast.walk(tree) if isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id == "ServerConfig")
     return copy.deepcopy(next(k.value for k in call.keywords if k.arg == name))
 

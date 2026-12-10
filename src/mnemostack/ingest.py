@@ -55,6 +55,7 @@ from mnemostack.embeddings.roles import (
 )
 from mnemostack.observability.recorder import counter, histogram
 from mnemostack.quotas import enforce_points_quota
+from mnemostack.stats import HourlyStats, stats_file_from_env
 from mnemostack.vector import VectorStore
 
 DEFAULT_WINDOW_SEPARATOR = "\n"
@@ -1078,6 +1079,7 @@ def ingest_remote_items(
     window_size: int = 1,
     on_retracted: str = "reactivate",
     restore: bool = False,
+    rollup: HourlyStats | None = None,
 ) -> RemoteIngestResults:
     """Ingest client-supplied items with store-backed duplicate detection.
 
@@ -1178,6 +1180,7 @@ def ingest_remote_items(
                 timestamp_key=timestamp_key,
                 timestamp_format=timestamp_format,
                 keep_retracted=on_retracted == "keep" and not restore,
+                rollup=rollup,
             )
         )
         if window_size > 1:
@@ -1193,6 +1196,7 @@ def ingest_remote_items(
                 max_points=max_points,
                 text_key=text_key,
                 secret_policy=secret_policy,
+                rollup=rollup,
             )
         return results
 
@@ -1253,6 +1257,7 @@ def _ingest_remote_items_locked(
     timestamp_key: str,
     timestamp_format: str,
     keep_retracted: bool,
+    rollup: HourlyStats | None,
 ) -> list[RemoteMemoryResult]:
     ids = [
         stable_chunk_id(item.source, item.offset, item.text, tenant=tenant)
@@ -1306,6 +1311,8 @@ def _ingest_remote_items_locked(
         # will later fail embedding still count, since which one fails is
         # unknowable pre-embed — a mixed batch at the cap edge is rejected
         # whole rather than the commit-nothing invariant weakened.)
+        embedding_rollup = rollup if rollup is not None else HourlyStats(stats_file_from_env())
+
         def _meter_spend() -> None:
             # Per-tenant embedding-spend attribution — not from result
             # statuses: duplicates and reactivations never reach this
@@ -1315,6 +1322,10 @@ def _ingest_remote_items_locked(
             # token proxy. Emitted in the shared layer, so the MCP
             # remember tool attributes identically into its process
             # recorder.
+            if tenant is None and embedding_rollup.path is None:
+                return
+            chars = sum(len(item.text) for item in to_ingest)
+            embedding_rollup.record_embedding(tenant, chars)
             if tenant is None:
                 return
             counter(
@@ -1324,7 +1335,7 @@ def _ingest_remote_items_locked(
             )
             counter(
                 "mnemostack.tenant.embedded_chars",
-                sum(len(item.text) for item in to_ingest),
+                chars,
                 labels={"tenant": tenant},
             )
 

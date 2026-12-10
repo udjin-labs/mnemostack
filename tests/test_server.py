@@ -1231,3 +1231,28 @@ def test_graph_probe_failure_does_not_close_driver_under_running_probe(monkeypat
     driver.close.assert_called_once()
     assert health().memgraph
     assert factory.call_count == 2
+
+
+@pytest.mark.parametrize("route", ["/recall", "/answer"])
+def test_as_of_request_validation(monkeypatch, route):
+    app, _ = _patched_app(monkeypatch)
+    client = TestClient(app)
+    for as_of in (
+        "2026-02-31", "2026-13", "0000", "2026-04-15T24",
+        "2026-04-15T10:60", "2026-04-15T10:00:60Z",
+        "2026-04-01T24:01", "2026-04-01T24:00:01", "2026-04-01T24:00:00.01Z",
+        "2026-04-01T12:00+24:00",
+    ):
+        response = client.post(route, json={"query": "one", "as_of": as_of})
+        assert response.status_code == 422
+        error, = response.json()["detail"]
+        assert error["loc"] == ["body", "as_of"]
+        assert "valid ISO-8601 date or datetime" in error["msg"]
+    for as_of in (
+        "2026", "2026-04", "2026-02-28", "2026-02-28T12:00:00Z",
+        "2026-04-15T10:00:00.12Z", "2026-04-15T10:00:00+0000", "2026-04-15T10",
+        "20260415T100000Z", "2026-W16-3",
+        "2026-04-01T24:00", "2026-04-01T24:00:00",
+        "2026-04-01T24:00:00.000Z", "20260401T240000+00:00",
+    ):
+        assert client.post(route, json={"query": "one", "as_of": as_of}).status_code == 200

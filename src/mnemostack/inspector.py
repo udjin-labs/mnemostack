@@ -32,13 +32,24 @@ Install the server extra: ``pip install 'mnemostack[server]'``.
 from __future__ import annotations
 
 import logging
+import math
+import os
+import sqlite3
 import threading
-from typing import TYPE_CHECKING, Any, cast
+from collections.abc import Callable
+from contextlib import asynccontextmanager, closing
+from pathlib import Path
+from types import SimpleNamespace
+from typing import TYPE_CHECKING, Annotated, Any, cast
 
 try:
     from fastapi import Body, Depends, FastAPI, Header, HTTPException, Query, Request
-    from fastapi.responses import HTMLResponse
-    from pydantic import BaseModel, Field
+    from fastapi.concurrency import run_in_threadpool
+    from fastapi.responses import FileResponse
+    from fastapi.staticfiles import StaticFiles
+    from pydantic import AfterValidator, BaseModel, Field
+    from starlette.datastructures import MutableHeaders
+    from starlette.types import ASGIApp, Message, Receive, Scope, Send
 except ImportError as e:  # pragma: no cover - import guard
     raise ImportError(
         "FastAPI is not installed. Install the optional server extra: "
@@ -50,7 +61,7 @@ from qdrant_client.models import Filter, IsEmptyCondition, PayloadField
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from mnemostack.auth import FileKeyStore
 
-from mnemostack import __version__
+from mnemostack import __version__, reembed
 from mnemostack.config import provider_kwargs, quantization_kwargs
 from mnemostack.embeddings import get_provider
 from mnemostack.embeddings.roles import (
@@ -58,7 +69,30 @@ from mnemostack.embeddings.roles import (
     SpaceGuard,
     embed_query_via,
 )
-from mnemostack.server import ServerConfig, _make_probe_client
+from mnemostack.graph.factory import make_graph_store
+from mnemostack.ingest import coerce_point_ids, validate_remote_ids
+from mnemostack.jobs import JobConflictError, JobLockError, JobRunner, default_jobs_path
+from mnemostack.recall.filters import validate_filters
+from mnemostack.recall.pipeline import FileStateStore, InhibitionOfReturn, QLearningReranker
+from mnemostack.server import (
+    AnswerRequest,
+    AnswerResponse,
+    AsOf,
+    DeleteMemoriesRequest,
+    DeleteMemoriesResponse,
+    FeedbackRequest,
+    FeedbackResponse,
+    InvalidateRequest,
+    InvalidateResponse,
+    RecallRequest,
+    ServerConfig,
+    _delete_memories,
+    _feedback,
+    _invalidate,
+    _make_probe_client,
+    build_app,
+)
+from mnemostack.stats import HourlyStats
 from mnemostack.vector import VectorStore
 from mnemostack.vector.qdrant import (
     TENANT_ID_KEY,
@@ -67,290 +101,48 @@ from mnemostack.vector.qdrant import (
 )
 
 log = logging.getLogger(__name__)
-
-# One self-contained page: no external scripts/styles/fonts (CSP-safe), plain and
-# functional. Vanilla JS talks to the /api/* endpoints. Auth (admin console) is by
-# header the JS sets from an in-memory key — never a cookie, so no CSRF surface.
-INSPECTOR_HTML = """<!doctype html>
-<html lang="en"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>mnemostack inspector</title>
-<style>
- :root{color-scheme:light dark}
- body{font:14px/1.5 system-ui,sans-serif;margin:0;padding:1rem;max-width:1100px}
- h1{font-size:1.1rem;margin:.2rem 0 1rem}
- .muted{opacity:.65} .mono{font-family:ui-monospace,monospace}
- .bar{display:flex;gap:.6rem;align-items:center;flex-wrap:wrap;margin-bottom:1rem}
- select,input,button{font:inherit;padding:.35rem .5rem;border:1px solid #8886;border-radius:6px;background:transparent;color:inherit}
- input[type=text],input[type=password]{min-width:14rem}
- button{cursor:pointer}
- .cards{display:flex;gap:.6rem;flex-wrap:wrap;margin-bottom:1rem}
- .card{border:1px solid #8884;border-radius:8px;padding:.6rem .9rem;min-width:8rem}
- .card b{font-size:1.4rem;display:block}
- .ok{color:#2a8}.bad{color:#c44}.off{opacity:.5}
- table{border-collapse:collapse;width:100%}
- th,td{text-align:left;padding:.4rem .5rem;border-bottom:1px solid #8883;vertical-align:top}
- td.txt{max-width:44rem}
- tr.stale{opacity:.55}
- .pill{font-size:.75rem;border:1px solid #8886;border-radius:999px;padding:0 .5rem}
- pre{white-space:pre-wrap;word-break:break-word;background:#8881;padding:.6rem;border-radius:6px}
- nav.tabs{display:flex;gap:.3rem;margin:.4rem 0 1rem;border-bottom:1px solid #8883}
- nav.tabs button{border:0;border-bottom:2px solid transparent;border-radius:0;background:transparent;padding:.4rem .8rem}
- nav.tabs button.active{border-bottom-color:currentColor;font-weight:600}
- .panel{border:1px solid #8884;border-radius:8px;padding:.8rem;margin-bottom:1rem}
- .plaintext{background:#2a81;border:1px solid #2a8;border-radius:6px;padding:.6rem;margin:.6rem 0}
- .err{color:#c44}
- label.chk{border:0;padding:0;display:inline-flex;gap:.2rem;align-items:center}
-</style></head><body>
-<h1>mnemostack inspector <span class="muted mono" id="ver"></span> <span class="pill" id="mode">read-only</span></h1>
-<div class="bar" id="keybar" hidden>
- <b>admin key required</b>
- <input type="password" id="key" placeholder="admin service key (msk_…)" autocomplete="off">
- <button id="keygo">Unlock</button>
- <span class="err" id="keyerr"></span>
-</div>
-<nav class="tabs">
- <button data-tab="browse" class="active">Browse</button>
- <button data-tab="keys" hidden>Keys</button>
- <button data-tab="quotas" hidden>Quotas</button>
- <button data-tab="audit" hidden>Audit</button>
-</nav>
-
-<section id="tab-browse">
- <div class="bar">
-  <label>tenant <select id="tenant"></select></label> <input id="tenant-manual" placeholder="or type a tenant id" size="16">
-  <input type="text" id="q" placeholder="smoke query (vector search) — empty = browse records">
-  <input type="text" id="filters" placeholder='filters JSON e.g. {"source":"notes.md"}' style="min-width:20rem">
-  <button id="go">Search</button>
-  <span class="muted" id="status"></span>
- </div>
- <div class="cards" id="cards"></div>
- <table><thead><tr><th>id</th><th>source</th><th>text</th><th>state</th></tr></thead>
- <tbody id="rows"></tbody></table>
- <pre id="detail" hidden></pre>
-</section>
-
-<section id="tab-keys" hidden>
- <div class="panel">
-  <b>Issue a service key</b>
-  <div class="bar">
-   <input type="text" id="k-tenant" placeholder="tenant id">
-   <label class="chk"><input type="checkbox" class="k-scope" value="read" checked>read</label>
-   <label class="chk"><input type="checkbox" class="k-scope" value="write">write</label>
-   <label class="chk"><input type="checkbox" class="k-scope" value="admin">admin</label>
-   <input type="text" id="k-label" placeholder="label (optional)">
-   <button id="k-issue">Issue</button>
-   <span class="err" id="k-err"></span>
-  </div>
-  <div class="muted">admin is a <b>global</b> operator scope — full access to every tenant's
-   keys and quotas, not just the tenant above.</div>
-  <div class="plaintext" id="k-plain" hidden></div>
- </div>
- <table><thead><tr><th>id</th><th>tenant</th><th>scopes</th><th>label</th><th>created</th><th></th></tr></thead>
- <tbody id="k-rows"></tbody></table>
-</section>
-
-<section id="tab-quotas" hidden>
- <div class="panel">
-  <b>Set a tenant quota</b> <span class="muted">(blank = leave unchanged; sets only what you fill)</span>
-  <div class="bar">
-   <input type="text" id="q-tenant" placeholder="tenant id">
-   <input type="text" id="q-points" placeholder="max_points" size="10">
-   <input type="text" id="q-rps" placeholder="max_rps" size="8">
-   <input type="text" id="q-burst" placeholder="burst" size="6">
-   <button id="q-set">Set</button>
-   <span class="err" id="q-err"></span>
-  </div>
- </div>
- <table><thead><tr><th>tenant</th><th>max_points</th><th>max_rps</th><th>burst</th><th></th></tr></thead>
- <tbody id="q-rows"></tbody></table>
-</section>
-
-<section id="tab-audit" hidden>
- <div class="bar">
-  <button id="a-refresh">Refresh</button>
-  <span class="muted" id="a-status"></span>
- </div>
- <table><thead><tr><th>time</th><th>action</th><th>actor</th><th>tenant</th><th>outcome</th><th>details</th></tr></thead>
- <tbody id="a-rows"></tbody></table>
-</section>
-
-<script>
-const $=s=>document.querySelector(s), $$=s=>[...document.querySelectorAll(s)];
-const esc=t=>String(t??"").replace(/[<&>"']/g,c=>({"<":"&lt;","&":"&amp;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
-let KEY="";  // admin key, in-memory only (never persisted) — lost on reload by design
-async function j(u,opts){
-  opts=opts||{}; opts.headers=Object.assign({},opts.headers);
-  if(KEY) opts.headers["X-API-Key"]=KEY;
-  if(opts.body){opts.headers["Content-Type"]="application/json";}
-  const r=await fetch(u,opts);
-  const body=await r.text();
-  if(!r.ok){let d;try{d=JSON.parse(body).detail}catch(e){d=body}
-    const err=new Error((d||r.statusText)); err.status=r.status; throw err;}
-  return body?JSON.parse(body):{};
+_STATIC = Path(__file__).with_name("inspector_static")
+_SECURITY_HEADERS = {
+    "Content-Security-Policy": (
+        "default-src 'self'; img-src 'self' data:; style-src 'self'; "
+        "script-src 'self'; connect-src 'self'; frame-ancestors 'none'; "
+        "base-uri 'none'; form-action 'self'"
+    ),
+    "X-Frame-Options": "DENY",
+    "Referrer-Policy": "no-referrer",
+    "X-Content-Type-Options": "nosniff",
 }
-function tenant(){return $("#tenant-manual").value.trim()||$("#tenant").value;}
-function effBurst(q){return q.burst!=null?q.burst:(q.max_rps!=null?Math.max(1,Math.ceil(q.max_rps)):null);}
+_DOCS_PATHS = frozenset({"/docs", "/redoc", "/docs/oauth2-redirect", "/openapi.json"})
+_DOCS_SECURITY_HEADERS = {
+    name: value
+    for name, value in _SECURITY_HEADERS.items()
+    if name not in {"Content-Security-Policy", "X-Frame-Options"}
+}
 
-// ---- tabs ----
-$$("nav.tabs button").forEach(b=>b.addEventListener("click",()=>{
-  $$("nav.tabs button").forEach(x=>x.classList.remove("active"));b.classList.add("active");
-  for(const t of ["browse","keys","quotas","audit"])$("#tab-"+t).hidden=(t!==b.dataset.tab);
-}));
 
-// ---- browse ----
-async function loadTenants(){
-  const d=await j("/api/tenants?limit=1000");$("#ver").textContent="v"+d.version;
-  const sel=$("#tenant");sel.innerHTML='<option value="">(all / unscoped)</option>';
-  if(d.ok===false){$("#status").textContent=d.error||"tenant lookup failed";}
-  for(const t of d.tenants){const o=document.createElement("option");o.value=t.id;o.textContent=t.id+" ("+t.count+")";sel.appendChild(o);}
-}
-async function loadOverview(){
-  const d=await j("/api/overview?tenant="+encodeURIComponent(tenant()));
-  const dep=(ok,label)=>`<div class="card"><b class="${ok===null?'off':ok?'ok':'bad'}">${ok===null?'—':ok?'up':'down'}</b>${label}</div>`;
-  $("#cards").innerHTML=
-    `<div class="card"><b>${d.points}</b>points</div>`+
-    `<div class="card"><b>${d.invalidated}</b>invalidated</div>`+
-    dep(d.qdrant,"qdrant")+dep(d.memgraph,"memgraph (graph)");
-}
-async function loadRecords(){
-  $("#detail").hidden=true;$("#detail").textContent="";$("#status").textContent="loading…";
-  const p=new URLSearchParams({tenant:tenant(),limit:"50"});
-  if($("#q").value)p.set("q",$("#q").value);
-  if($("#filters").value)p.set("filters",$("#filters").value);
-  let d;try{d=await j("/api/records?"+p);}catch(e){$("#status").textContent=e.message;return;}
-  if(d.error){$("#status").textContent=d.error;$("#rows").innerHTML="";window._recs={};return;}
-  $("#status").textContent=d.records.length+" record(s)"+(d.mode?" · "+d.mode:"");
-  $("#rows").innerHTML=d.records.map(r=>
-    `<tr class="${r.invalidated?'stale':''}" data-id="${esc(r.id)}">
-      <td class="mono">${esc(r.id).slice(0,12)}…</td><td>${esc(r.source)}</td>
-      <td class="txt">${esc(r.text).slice(0,300)}</td>
-      <td>${r.invalidated?'<span class="pill">stale</span>':''}</td></tr>`).join("");
-  window._recs=Object.fromEntries(d.records.map(r=>[r.id,r]));
-}
-$("#rows").addEventListener("click",e=>{const tr=e.target.closest("tr");if(!tr)return;
-  const r=window._recs[tr.dataset.id];if(!r)return;
-  $("#detail").hidden=false;$("#detail").textContent=JSON.stringify(r,null,2);});
-$("#tenant").addEventListener("change",()=>{loadOverview();loadRecords();});
-$("#tenant-manual").addEventListener("change",()=>{loadOverview();loadRecords();});
-$("#go").addEventListener("click",loadRecords);
-$("#q").addEventListener("keydown",e=>{if(e.key==="Enter")loadRecords();});
+class _InspectorApp(FastAPI):
+    def build_middleware_stack(self) -> ASGIApp:
+        # Wrap the error middleware too, so its 500 responses carry the headers.
+        app = super().build_middleware_stack()
 
-// ---- keys management ----
-async function loadKeys(){
-  const d=await j("/api/keys");
-  $("#k-rows").innerHTML=d.keys.map(k=>
-    `<tr><td class="mono">${esc(k.id)}</td><td>${esc(k.tenant)}</td>
-      <td>${(k.scopes||[]).map(s=>'<span class="pill">'+esc(s)+'</span>').join(" ")}</td>
-      <td>${esc(k.label||"")}</td><td class="muted">${esc(k.created_at||"")}</td>
-      <td><button data-revoke="${esc(k.id)}">revoke</button></td></tr>`).join("")
-    ||'<tr><td colspan="6" class="muted">no keys</td></tr>';
-}
-$("#k-issue").addEventListener("click",async()=>{
-  $("#k-err").textContent="";$("#k-plain").hidden=true;
-  const scopes=$$(".k-scope").filter(c=>c.checked).map(c=>c.value);
-  if(scopes.includes("admin")&&!confirm(
-    "An admin key has FULL access to ALL tenants (their keys and quotas), not just "
-    +"the tenant you entered. Issue this admin key?"))return;
-  try{
-    const d=await j("/api/keys",{method:"POST",body:JSON.stringify(
-      {tenant:$("#k-tenant").value.trim(),scopes,label:$("#k-label").value})});
-    $("#k-plain").hidden=false;
-    $("#k-plain").innerHTML="key <b class='mono'>"+esc(d.key)+"</b> for <b>"+esc(d.tenant)+
-      "</b> — <b>copy now, it is not shown again</b>";
-    $("#k-tenant").value="";$("#k-label").value="";await loadKeys();
-  }catch(e){$("#k-err").textContent=e.message;}
-});
-$("#k-rows").addEventListener("click",async e=>{
-  const id=e.target.dataset.revoke;if(!id)return;
-  if(!confirm("Revoke key "+id+"?"))return;
-  try{await j("/api/keys/"+encodeURIComponent(id),{method:"DELETE"});await loadKeys();}
-  catch(err){alert(err.message);}
-});
+        async def with_headers(scope: Scope, receive: Receive, send: Send) -> None:
+            async def send_with_headers(message: Message) -> None:
+                if message["type"] == "http.response.start":
+                    path = scope["path"]
+                    headers = (
+                        _DOCS_SECURITY_HEADERS
+                        if path in _DOCS_PATHS
+                        else _SECURITY_HEADERS
+                    )
+                    response_headers = MutableHeaders(scope=message)
+                    response_headers.update(headers)
+                    if path == "/" or path.startswith("/static/"):
+                        response_headers["Cache-Control"] = "no-cache"
+                await send(message)
 
-// ---- quotas management ----
-async function loadQuotas(){
-  const d=await j("/api/quotas");
-  const fmt=v=>v==null?'<span class="muted">—</span>':esc(v);
-  $("#q-rows").innerHTML=d.quotas.map(q=>
-    `<tr><td>${esc(q.tenant)}</td><td>${fmt(q.max_points)}</td><td>${fmt(q.max_rps)}</td>
-      <td>${fmt(effBurst(q))}</td>
-      <td><button data-rmq="${esc(q.tenant)}">remove</button></td></tr>`).join("")
-    ||'<tr><td colspan="5" class="muted">no quotas</td></tr>';
-}
-$("#q-set").addEventListener("click",async()=>{
-  $("#q-err").textContent="";
-  const t=$("#q-tenant").value.trim();if(!t){$("#q-err").textContent="tenant required";return;}
-  // Only include a field the operator actually typed (partial update). Validate
-  // numerics client-side: a non-numeric typo must be an error, NOT silently sent
-  // as null (which the server would read as "clear this cap").
-  const body={};
-  for(const [id,key,int] of [["#q-points","max_points",1],["#q-rps","max_rps",0],["#q-burst","burst",1]]){
-    const s=$(id).value.trim(); if(s==="")continue;
-    const re=int?/^\\d+$/:/^\\d*\\.?\\d+$/;
-    if(!re.test(s)){$("#q-err").textContent=key+(int?" must be a whole number":" must be a number");return;}
-    body[key]=int?parseInt(s,10):parseFloat(s);
-  }
-  if(!Object.keys(body).length){$("#q-err").textContent="fill at least one field";return;}
-  try{await j("/api/quotas/"+encodeURIComponent(t),{method:"PUT",body:JSON.stringify(body)});
-    $("#q-points").value=$("#q-rps").value=$("#q-burst").value="";await loadQuotas();}
-  catch(e){$("#q-err").textContent=e.message;}
-});
-$("#q-rows").addEventListener("click",async e=>{
-  const t=e.target.dataset.rmq;if(!t)return;
-  if(!confirm("Remove quota for "+t+"?"))return;
-  try{await j("/api/quotas/"+encodeURIComponent(t),{method:"DELETE"});await loadQuotas();}
-  catch(err){alert(err.message);}
-});
+            await app(scope, receive, send_with_headers)
 
-// ---- audit ----
-async function loadAudit(){
-  const d=await j("/api/audit");
-  if(!d.enabled){$("#a-status").textContent="auditing is off — set MNEMOSTACK_AUDIT_FILE and restart";$("#a-rows").innerHTML="";return;}
-  $("#a-status").textContent=d.skipped+" unparseable line(s) skipped"+(d.complete===false?" in the part read (earlier lines not checked)":"");
-  $("#a-rows").innerHTML=d.events.slice().reverse().map(e=>
-    `<tr><td>${esc((e.ts||"").replace("T"," ").slice(0,19))}</td><td>${esc(e.action)}</td>`+
-    `<td>${esc(e.actor)}</td><td>${esc(e.tenant??"")}</td><td>${esc(e.outcome)}</td>`+
-    `<td class="muted">${esc(JSON.stringify(e.details||{}))}</td></tr>`).join("");
-}
-$("#a-refresh").addEventListener("click",()=>loadAudit().catch(e=>{$("#a-status").textContent=e.message;}));
-
-// ---- boot / auth ----
-async function loadBrowse(){await loadTenants();await loadOverview();await loadRecords();}
-async function probeManage(){
-  // /api/keys is admin-only; 200 => admin console, 403 => read-only/no-auth mode,
-  // 501 => admin console but keys are managed externally (verify-only backend,
-  // e.g. OpenBao) — hide the Keys panel, keep quotas manageable.
-  try{await loadKeys();$('nav.tabs button[data-tab="keys"]').hidden=false;}
-  catch(e){
-    if(e.status===403)return;          // not an admin console; stay read-only
-    if(e.status!==501)throw e;         // 401 -> boot() keybar; others surface
-  }
-  $("#mode").textContent="admin";
-  // Quotas independently: a broken/unreadable quota store (503) must not hide the
-  // otherwise-usable keys panel — and vice versa (external keys, local quotas).
-  try{await loadQuotas();$('nav.tabs button[data-tab="quotas"]').hidden=false;}
-  catch(e){/* leave the quotas tab hidden; the rest of the console still works */}
-  // Audit tab is ALWAYS shown in admin mode: a configured-but-unreadable trail
-  // must surface as a visible error (the read fails loud by design), not a
-  // silently missing tab that masks the outage. Disabled auditing renders its
-  // own how-to-enable notice inside the tab.
-  try{await loadAudit();}
-  catch(e){$("#a-status").textContent="audit log unreadable: "+e.message;$("#a-rows").innerHTML="";}
-  $('nav.tabs button[data-tab="audit"]').hidden=false;
-}
-async function boot(){
-  try{await loadBrowse();$("#keybar").hidden=true;await probeManage();}
-  catch(e){
-    if(e.status===401){$("#keybar").hidden=false;$("#mode").textContent="auth required";
-      if(KEY)$("#keyerr").textContent="invalid or non-admin key";}
-    else $("#status").textContent=e.message;
-  }
-}
-$("#keygo").addEventListener("click",()=>{KEY=$("#key").value.trim();$("#keyerr").textContent="";boot();});
-$("#key").addEventListener("keydown",e=>{if(e.key==="Enter")$("#keygo").click();});
-boot();
-</script></body></html>"""
+        return with_headers
 
 
 def _graph_reachable(cfg: ServerConfig) -> bool | None:
@@ -398,6 +190,53 @@ class _KeyCreate(BaseModel):
     label: str = Field("", max_length=200)
 
 
+class _TenantCreate(_KeyCreate):
+    max_points: Any = None
+    max_rps: Any = None
+    burst: Any = None
+
+
+class _JobCreate(BaseModel):
+    kind: str
+    options: dict[str, Any] = Field(default_factory=dict)
+
+
+class _ReembedCompare(BaseModel):
+    questions: list[Annotated[str, Field(min_length=1)]] = Field(min_length=1, max_length=20)
+    target: str = Field(min_length=1)
+    provider: str = Field(min_length=1)
+    model: str | None = Field(None, min_length=1)
+    host: str | None = Field(None, min_length=1)
+
+
+class _AliasSet(BaseModel):
+    alias: str = Field(min_length=1)
+    collection: str = Field(min_length=1)
+    allow_dimension_change: bool = False
+    allow_incomplete: bool = False
+
+
+class _ConsoleQuery(BaseModel):
+    query: str = Field(..., min_length=1)
+    tenant: str | None = Field(None, min_length=1)
+    limit: int = Field(10, ge=1, le=100)
+    as_of: AsOf = None
+    include_invalidated: bool = False
+    filters: Annotated[dict[str, Any] | None, AfterValidator(validate_filters)] = None
+
+
+class _ConsoleRecall(_ConsoleQuery):
+    compare: bool = False
+
+
+class _ConsoleFeedback(FeedbackRequest):
+    tenant: str | None = Field(None, min_length=1)
+
+
+class _ConsoleInvalidate(BaseModel):
+    valid_until: str | None = Field(None, max_length=64)
+
+
 def build_inspector_app(config: ServerConfig | None = None) -> FastAPI:
     cfg = config or ServerConfig.from_env()
     # Admin console (issue/revoke keys, manage quotas) is unlocked by `--auth`,
@@ -415,6 +254,23 @@ def build_inspector_app(config: ServerConfig | None = None) -> FastAPI:
         # hides the Keys panel (quotas remain manageable either way).
         key_store = make_key_store(cfg.keys_file)
         quota_store = FileQuotaStore(cfg.quotas_file)
+    jobs = None
+    jobs_unavailable = (
+        "Job storage unavailable. Set MNEMOSTACK_JOBS_FILE to a writable SQLite path."
+    )
+    if cfg.auth_enabled:
+        try:
+            jobs = JobRunner(
+                default_jobs_path(), collection=cfg.collection, qdrant=cfg.qdrant_url,
+                text_key=cfg.text_key, embedding_timeout=cfg.embedding_timeout,
+                ollama_host=cfg.ollama_host,
+                snapshot_timeout=int(os.environ.get("MNEMOSTACK_SNAPSHOT_TIMEOUT", "600")),
+            )
+        except JobLockError as e:
+            jobs_unavailable = str(e)
+            log.warning("%s", e)
+        except (OSError, sqlite3.Error, RuntimeError, ValueError) as e:
+            log.warning("job storage unavailable: %s", e)
     keys_manageable = all(
         hasattr(key_store, m) for m in ("issue", "revoke_guarded", "list_keys")
     )
@@ -428,6 +284,7 @@ def build_inspector_app(config: ServerConfig | None = None) -> FastAPI:
         collection=cfg.collection,
         dimension=1,
         host=cfg.qdrant_url,
+        text_key=cfg.text_key,
         **quantization_kwargs(cfg.quantization_rescore, cfg.quantization_oversampling, cfg.hnsw_ef),
     )
     # A separate short-timeout client for reachability probes, so a slow or
@@ -477,7 +334,34 @@ def build_inspector_app(config: ServerConfig | None = None) -> FastAPI:
             return str(e)
         return None
 
-    app = FastAPI(title="mnemostack inspector", version=__version__)
+    graph: Any = None
+    graph_lock = threading.Lock()
+
+    def _get_graph(uri: str) -> Any:
+        nonlocal graph
+        with graph_lock:
+            if graph is None:
+                graph = make_graph_store(
+                    uri,
+                    timeout=cfg.graph_timeout,
+                    user=cfg.graph_user,
+                    password=cfg.graph_password,
+                    database=cfg.graph_database,
+                )
+            return graph
+
+    @asynccontextmanager
+    async def lifespan(app: FastAPI):
+        nonlocal graph
+        try:
+            yield
+        finally:
+            if graph is not None:
+                graph.close()
+                graph = None
+
+    app = _InspectorApp(title="mnemostack inspector", version=__version__, lifespan=lifespan)
+    app.mount("/static", StaticFiles(directory=_STATIC), name="static")
 
     def _extract_key(authorization: str | None, x_api_key: str | None) -> str | None:
         if x_api_key:
@@ -485,6 +369,11 @@ def build_inspector_app(config: ServerConfig | None = None) -> FastAPI:
         if authorization and authorization.lower().startswith("bearer "):
             return authorization[7:].strip()
         return None
+
+    def _key_actor(principal: Any) -> str:
+        if getattr(principal, "key_id", None):
+            return f"key:{principal.key_id}"
+        return f"key:?(tenant={principal.tenant})"
 
     def _audit_evt(
         action: str,
@@ -501,14 +390,7 @@ def build_inspector_app(config: ServerConfig | None = None) -> FastAPI:
         from mnemostack.audit import audit_log_from_env
 
         if actor is None:
-            if principal is not None and getattr(principal, "key_id", None):
-                actor = f"key:{principal.key_id}"
-            elif principal is not None:
-                # A backend whose records carry no id (e.g. a bare OpenBao
-                # record) — attribute to the key's tenant, the next-best handle.
-                actor = f"key:?(tenant={principal.tenant})"
-            else:
-                actor = "anonymous"
+            actor = _key_actor(principal) if principal is not None else "anonymous"
         audit_log_from_env().record(
             action,
             tenant=tenant,
@@ -532,7 +414,7 @@ def build_inspector_app(config: ServerConfig | None = None) -> FastAPI:
                 if manage:
                     raise HTTPException(
                         status_code=403,
-                        detail="key/quota management requires `mnemostack inspect --auth`",
+                        detail="console management requires `mnemostack inspect --auth`",
                     )
                 return None  # read-only browse is open without --auth (legacy)
             key = _extract_key(authorization, x_api_key)
@@ -569,6 +451,189 @@ def build_inspector_app(config: ServerConfig | None = None) -> FastAPI:
     _browse = Depends(_require(manage=False))
     _admin = Depends(_require(manage=True))
 
+    console: SimpleNamespace | None = None
+    console_lock = threading.Lock()
+
+    def _get_console() -> SimpleNamespace:
+        nonlocal console
+        with console_lock:
+            if console is None:
+                console = build_app(cfg).state.console
+            return console
+
+    def _console_tenant(tenant: str | None, *, mutation: bool = False) -> str | None:
+        effective = tenant if tenant is not None else cfg.default_tenant
+        if mutation and not effective:
+            raise HTTPException(status_code=400, detail="tenant is required")
+        return effective
+
+    rollup = HourlyStats(cfg.stats_file)
+
+    @app.get("/api/console/overview")
+    def console_overview(
+        tenant: str | None = None, hours: int = 24, _p=_admin
+    ) -> dict[str, Any]:
+        if hours not in (24, 168, 720):
+            raise HTTPException(status_code=422, detail="hours must be 24, 168, or 720")
+        overview = rollup.read_summary(tenant or None, hours)
+        raw_price = os.environ.get("MNEMOSTACK_EMBED_PRICE_PER_MTOK")
+        if raw_price and "history_error" not in overview:
+            try:
+                price = float(raw_price)
+            except ValueError:
+                return overview
+            if math.isfinite(price) and price >= 0:
+                cost = (overview["embedded_chars"] / 4_000_000) * price
+                if math.isfinite(cost):
+                    overview["embedding_cost_estimate"] = cost
+        return overview
+
+    @app.post("/api/console/recall")
+    async def console_recall(body: _ConsoleRecall, _p=_admin) -> dict[str, Any]:
+        backend = await run_in_threadpool(_get_console)
+        tenant = _console_tenant(body.tenant)
+        req = RecallRequest(
+            **body.model_dump(exclude={"tenant", "compare"}), include_trace=True
+        )
+        response = await backend.recall(req, tenant, record=False, record_stats=False)
+        result = response.model_dump()
+        if body.compare:
+            comparison = await backend.recall(
+                req, tenant, record=False, record_stats=False, use_reranker=False,
+            )
+            result["without_reranker"] = comparison.model_dump()["results"]
+            result["without_reranker_degraded"] = comparison.degraded
+            result["without_reranker_notes"] = comparison.notes
+        return result
+
+    @app.post("/api/console/answer", response_model=AnswerResponse)
+    async def console_answer(body: _ConsoleQuery, _p=_admin) -> AnswerResponse:
+        if cfg.llm_name.lower() == "none":
+            raise HTTPException(status_code=501, detail="answer generator unavailable")
+        backend = await run_in_threadpool(_get_console)
+        if not backend.answer_available:
+            raise HTTPException(status_code=501, detail="answer generator unavailable")
+        req = AnswerRequest(**body.model_dump(exclude={"tenant"}), include_trace=True)
+        return await backend.answer(
+            req, _console_tenant(body.tenant), record=False, record_stats=False,
+        )
+
+    @app.get("/api/console/memory/{id}")
+    def console_memory(
+        id: str, tenant: Annotated[str | None, Query(min_length=1)] = None, _p=_admin
+    ) -> dict[str, Any]:
+        scope = _console_tenant(tenant, mutation=True)
+        problem = validate_remote_ids([id])
+        if problem:
+            raise HTTPException(status_code=400, detail=problem)
+        point_id = coerce_point_ids([id])[0]
+        payload = (
+            store.retrieve_payload(point_id, tenant=scope)
+            if store.collection_exists()
+            else None
+        )
+        if payload is None:
+            raise HTTPException(status_code=404, detail="memory not found")
+        result = {
+            "id": str(point_id),
+            "text": payload.get(cfg.text_key or "text", payload.get("text", "")),
+            "payload": payload,
+            "valid_from": payload.get("valid_from"),
+            "valid_until": payload.get("valid_until"),
+            "invalidated_at": payload.get("invalidated_at"),
+            "graph_facts": [],
+            "graph_lookup_available": False,
+        }
+        if cfg.graph_uri:
+            source = payload.get("source")
+            index_root = payload.get("index_root")
+            try:
+                # Markdown uses the corpus-relative source as the graph file name.
+                result["graph_facts"] = _get_graph(cfg.graph_uri).memory_file_facts(
+                    str(point_id),
+                    path=source if isinstance(source, str) else None,
+                    index_root=index_root if isinstance(index_root, str) else None,
+                    tenant=scope,
+                )
+                result["graph_lookup_available"] = True
+            except Exception as exc:
+                log.warning("memory graph lookup failed: %s", exc)
+                result["graph_error"] = str(exc) or type(exc).__name__
+        return result
+
+    @app.post("/api/console/memory/{id}/invalidate", response_model=InvalidateResponse)
+    def console_invalidate(
+        id: str,
+        body: _ConsoleInvalidate | None = None,
+        tenant: Annotated[str | None, Query(min_length=1)] = None,
+        _p=_admin,
+    ) -> InvalidateResponse:
+        point_id = coerce_point_ids([id])[0]
+        scope = None
+        try:
+            scope = _console_tenant(tenant, mutation=True)
+            req = InvalidateRequest(
+                ids=[point_id], source=None, invalidated_at=None, index_root=None,
+                valid_until=body.valid_until if body else None,
+            )
+            result = _invalidate(
+                req, scope, store=store, windows_on=cfg.remote_window_size > 1
+            )
+        except Exception:
+            _audit_evt(
+                "memory.invalidate", principal=_p, tenant=scope, id=point_id, outcome="error",
+            )
+            raise
+        _audit_evt(
+            "memory.invalidate", principal=_p, tenant=scope, id=point_id,
+            invalidated=result.invalidated,
+        )
+        return result
+
+    @app.delete("/api/console/memory/{id}", response_model=DeleteMemoriesResponse)
+    def console_delete(
+        id: str, tenant: Annotated[str | None, Query(min_length=1)] = None, _p=_admin
+    ) -> DeleteMemoriesResponse:
+        point_id = coerce_point_ids([id])[0]
+        scope = None
+        try:
+            scope = _console_tenant(tenant, mutation=True)
+            req = DeleteMemoriesRequest(ids=[point_id], source=None, index_root=None)
+            result = _delete_memories(
+                req, scope, store=store, windows_on=cfg.remote_window_size > 1
+            )
+        except Exception:
+            _audit_evt("memory.delete", principal=_p, tenant=scope, id=point_id, outcome="error")
+            raise
+        _audit_evt("memory.delete", principal=_p, tenant=scope, id=point_id, deleted=result.deleted)
+        return result
+
+    @app.post("/api/console/feedback", response_model=FeedbackResponse)
+    def console_feedback(body: _ConsoleFeedback, _p=_admin) -> FeedbackResponse:
+        point_id = coerce_point_ids([body.hit_id])[0]
+        scope = None
+        try:
+            scope = _console_tenant(body.tenant, mutation=True)
+            req = FeedbackRequest(
+                hit_id=str(point_id), **body.model_dump(exclude={"tenant", "hit_id"})
+            )
+            state_store = FileStateStore(cfg.state_path)
+            stages = (
+                QLearningReranker(state_store=state_store),
+                InhibitionOfReturn(state_store=state_store),
+            )
+            result = _feedback(req, scope, stages=stages)
+        except Exception:
+            _audit_evt(
+                "memory.feedback", principal=_p, tenant=scope, hit_id=point_id,
+                signal=body.signal, outcome="error",
+            )
+            raise
+        _audit_evt(
+            "memory.feedback", principal=_p, tenant=scope, hit_id=point_id, signal=body.signal,
+        )
+        return result
+
     def _qdrant_ok() -> bool:
         try:
             probe_client.get_collections()
@@ -600,9 +665,9 @@ def build_inspector_app(config: ServerConfig | None = None) -> FastAPI:
                 break
         return [{"id": k, "count": v} for k, v in sorted(counts.items(), key=lambda kv: str(kv[0]))]
 
-    @app.get("/", response_class=HTMLResponse, include_in_schema=False)
-    def index() -> str:
-        return INSPECTOR_HTML
+    @app.get("/", response_class=FileResponse, include_in_schema=False)
+    def index() -> FileResponse:
+        return FileResponse(_STATIC / "index.html", media_type="text/html")
 
     @app.get("/healthz", include_in_schema=False)
     def healthz() -> dict[str, Any]:
@@ -686,18 +751,23 @@ def build_inspector_app(config: ServerConfig | None = None) -> FastAPI:
                 }
 
     @app.get("/api/overview")
-    def overview(tenant: str = Query(""), _p=_browse) -> dict[str, Any]:
-        # tenant="" browses unscoped: all points, including a legacy single-tenant
-        # collection whose points carry no tenant_id. A named tenant scopes counts.
+    def overview(
+        tenant: str = Query(""), all_tenants: bool = False, _p=_browse,
+    ) -> dict[str, Any]:
+        if all_tenants and _p is None:
+            raise HTTPException(status_code=403, detail="all-tenant counts require an admin key")
         scoped = tenant or None
         ok = _qdrant_ok()  # short-timeout probe up front so a down Qdrant is prompt
         points = 0
         invalidated = 0
         if ok:
             try:
-                if scoped:
+                if all_tenants:
+                    points = store.client.count(collection_name=cfg.collection, exact=True).count
+                    inv_must: list[Any] = []
+                elif scoped:
                     points = store.count(tenant=scoped)
-                    inv_must: list[Any] = [_tenant_condition(scoped)]
+                    inv_must = [_tenant_condition(scoped)]
                 else:
                     # unscoped = legacy points only (no tenant_id), never cross-tenant
                     points = store.client.count(
@@ -714,7 +784,7 @@ def build_inspector_app(config: ServerConfig | None = None) -> FastAPI:
             except Exception as e:  # noqa: BLE001
                 log.warning("overview count failed for tenant=%r: %s", tenant, e)
         return {
-            "tenant": tenant,
+            "tenant": "" if all_tenants else tenant,
             "collection": cfg.collection,
             "points": points,
             "invalidated": invalidated,
@@ -838,11 +908,16 @@ def build_inspector_app(config: ServerConfig | None = None) -> FastAPI:
         except KeyStoreError as e:
             raise HTTPException(status_code=503, detail=f"key store unreadable: {e}") from e
 
-    @app.post("/api/keys", status_code=201)
-    def create_key(body: _KeyCreate, _p=_admin) -> dict[str, Any]:
+    def _issue_key(
+        body: _KeyCreate,
+        principal: Any,
+        *,
+        new_tenant: bool = False,
+        save_with: Callable[[Callable[[], None]], None] | None = None,
+    ) -> dict[str, Any]:
         """Issue a service key. The plaintext is returned ONCE (never stored) — the
         caller must copy it now."""
-        from mnemostack.auth import SCOPES, KeyStoreError
+        from mnemostack.auth import SCOPES, KeyStoreError, TenantHasKeysError
 
         ks = _require_manageable_keys()
         bad = [s for s in body.scopes if s not in SCOPES]
@@ -853,14 +928,17 @@ def build_inspector_app(config: ServerConfig | None = None) -> FastAPI:
             )
         try:
             key_id, plaintext = ks.issue(
-                body.tenant.strip(), body.scopes, label=body.label
+                body.tenant.strip(), body.scopes, label=body.label,
+                new_tenant=new_tenant, save_with=save_with,
             )
+        except TenantHasKeysError as e:
+            raise HTTPException(status_code=409, detail=str(e)) from e
         except ValueError as e:  # bad tenant/scope input → client error
             raise HTTPException(status_code=400, detail=str(e)) from e
         except KeyStoreError as e:  # unreadable/corrupt store → server error (like the rest)
             _audit_evt(
                 "keys.issue",
-                principal=_p,
+                principal=principal,
                 tenant=body.tenant.strip(),
                 outcome="error",
                 error=str(e),
@@ -869,7 +947,7 @@ def build_inspector_app(config: ServerConfig | None = None) -> FastAPI:
         # key_id only — never the plaintext or its hash (audit module contract).
         _audit_evt(
             "keys.issue",
-            principal=_p,
+            principal=principal,
             tenant=body.tenant.strip(),
             key_id=key_id,
             scopes=body.scopes,
@@ -877,6 +955,10 @@ def build_inspector_app(config: ServerConfig | None = None) -> FastAPI:
         )
         return {"id": key_id, "key": plaintext, "tenant": body.tenant.strip(),
                 "scopes": body.scopes, "label": body.label}
+
+    @app.post("/api/keys", status_code=201)
+    def create_key(body: _KeyCreate, _p=_admin) -> dict[str, Any]:
+        return _issue_key(body, _p)
 
     @app.delete("/api/keys/{key_id}")
     def revoke_key(key_id: str, _p=_admin) -> dict[str, Any]:
@@ -945,11 +1027,12 @@ def build_inspector_app(config: ServerConfig | None = None) -> FastAPI:
         except QuotaStoreError as e:
             raise HTTPException(status_code=503, detail=f"quota store unreadable: {e}") from e
 
-    @app.put("/api/quotas/{tenant:path}")
-    def set_quota(
+    def _set_quota(
         tenant: str,
-        body: dict[str, Any] = Body(default_factory=dict),  # noqa: B008 — FastAPI DI
-        _p=_admin,
+        body: dict[str, Any],
+        principal: Any,
+        *,
+        after_save: Callable[[], None] | None = None,
     ) -> dict[str, Any]:
         """Set a tenant's quota (partial update). A field PRESENT in the body is
         applied (``null`` clears it); an ABSENT field is left unchanged."""
@@ -967,18 +1050,18 @@ def build_inspector_app(config: ServerConfig | None = None) -> FastAPI:
             )
         kw = {field: body[field] if field in body else _UNSET for field in fields}
         try:
-            quota = quota_store.set(tenant.strip(), **kw)
+            quota = quota_store.set(tenant.strip(), after_save=after_save, **kw)
         except ValueError as e:
             raise HTTPException(status_code=400, detail=str(e)) from e
         except QuotaStoreError as e:
             _audit_evt(
-                "quota.set", principal=_p, tenant=tenant.strip(), outcome="error", error=str(e)
+                "quota.set", principal=principal, tenant=tenant.strip(), outcome="error", error=str(e)
             )
             raise HTTPException(status_code=503, detail=f"quota store error: {e}") from e
         # The RESULTING quota (partial update), so the trail shows what now applies.
         _audit_evt(
             "quota.set",
-            principal=_p,
+            principal=principal,
             tenant=tenant.strip(),
             max_points=quota.max_points,
             max_rps=quota.max_rps,
@@ -990,6 +1073,121 @@ def build_inspector_app(config: ServerConfig | None = None) -> FastAPI:
             "max_rps": quota.max_rps,
             "burst": quota.effective_burst(),
         }
+
+    @app.put("/api/quotas/{tenant:path}")
+    def set_quota(
+        tenant: str,
+        body: dict[str, Any] = Body(default_factory=dict),  # noqa: B008 — FastAPI DI
+        _p=_admin,
+    ) -> dict[str, Any]:
+        return _set_quota(tenant, body, _p)
+
+    @app.post("/api/console/tenants", status_code=201)
+    def create_tenant(body: _TenantCreate, _p=_admin) -> dict[str, Any]:
+        fields = body.model_dump(exclude_unset=True, include={"max_points", "max_rps", "burst"})
+        quota = None
+
+        def save_with_quota(save_key: Callable[[], None]) -> None:
+            nonlocal quota
+            quota = _set_quota(body.tenant, fields, _p, after_save=save_key)
+
+        key = _issue_key(
+            body, _p, new_tenant=True, save_with=save_with_quota if fields else None,
+        )
+        return {**key, "quota": quota}
+
+    @app.get("/api/console/reembed/estimate")
+    def reembed_estimate(
+        price_per_mtok: Annotated[float | None, Query(ge=0, allow_inf_nan=False)] = None,
+        tokens_per_minute: Annotated[float | None, Query(gt=0, allow_inf_nan=False)] = None,
+        _p=_admin,
+    ) -> dict[str, Any]:
+        return reembed.estimate(store, cfg.text_key, price_per_mtok, tokens_per_minute)
+
+    @app.post("/api/console/reembed/compare")
+    def reembed_compare(body: _ReembedCompare, _p=_admin) -> dict[str, Any]:
+        if not body.target.strip():
+            raise HTTPException(status_code=400, detail="target must be non-empty")
+        if body.host is not None and not body.host.strip():
+            raise HTTPException(status_code=400, detail="host must be non-empty")
+        try:
+            target_provider = get_provider(body.provider, **provider_kwargs(
+                body.provider, model=body.model, ollama_host=body.host or cfg.ollama_host,
+                timeout=cfg.embedding_timeout,
+            ))
+            target = VectorStore(
+                collection=body.target.strip(), dimension=1,
+                host=cfg.qdrant_url, text_key=cfg.text_key,
+            )
+            with closing(target.client):
+                results = reembed.compare(
+                    body.questions, (store, _get_provider()), (target, target_provider),
+                )
+        except (ValueError, EmbeddingSpaceError) as e:
+            raise HTTPException(status_code=400, detail=str(e)) from e
+        return {"results": results}
+
+    @app.get("/api/console/aliases")
+    def list_aliases(_p=_admin) -> dict[str, Any]:
+        return {"aliases": reembed.aliases(store.client)}
+
+    @app.post("/api/console/aliases")
+    def set_alias(body: _AliasSet, _p=_admin) -> dict[str, Any]:
+        alias, collection = body.alias.strip(), body.collection.strip()
+        overrides = {
+            "allow_dimension_change": body.allow_dimension_change,
+            "allow_incomplete": body.allow_incomplete,
+        }
+        details: dict[str, Any] = {"alias": alias, "collection": collection, **overrides}
+        try:
+            reembed.switch_alias(
+                store.client, alias, collection, jobs_path=jobs.path if jobs else None, **overrides,
+            )
+        except (ValueError, reembed.ReembedBusyError) as e:
+            _audit_evt(
+                "collection.alias", principal=_p, outcome="error",
+                error=type(e).__name__, **details,
+            )
+            status = 409 if isinstance(e, reembed.ReembedBusyError) else 400
+            raise HTTPException(status_code=status, detail=str(e)) from e
+        except Exception as e:  # noqa: BLE001 — audit backend failures
+            _audit_evt(
+                "collection.alias", principal=_p, outcome="error",
+                error=type(e).__name__, **details,
+            )
+            raise HTTPException(status_code=502, detail="Qdrant alias update failed") from e
+        _audit_evt("collection.alias", principal=_p, **details)
+        return {"alias": alias, "collection": collection}
+
+    def _job_runner() -> JobRunner:
+        if jobs is None:
+            raise HTTPException(
+                status_code=503,
+                detail=jobs_unavailable,
+            )
+        return jobs
+
+    @app.get("/api/console/jobs")
+    def list_jobs(_p=_admin) -> dict[str, Any]:
+        return {"jobs": _job_runner().list_jobs()}
+
+    @app.post("/api/console/jobs", status_code=202)
+    def start_job(body: _JobCreate, _p=_admin) -> dict[str, Any]:
+        try:
+            return _job_runner().start(body.kind, body.options, actor=_key_actor(_p))
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e)) from e
+        except JobConflictError as e:
+            raise HTTPException(status_code=409, detail=str(e)) from e
+
+    @app.post("/api/console/jobs/{job_id}/cancel", status_code=202)
+    def cancel_job(job_id: str, _p=_admin) -> dict[str, Any]:
+        try:
+            return _job_runner().cancel(job_id, actor=_key_actor(_p))
+        except KeyError as e:
+            raise HTTPException(status_code=404, detail="job not found") from e
+        except JobConflictError as e:
+            raise HTTPException(status_code=409, detail=str(e)) from e
 
     @app.delete("/api/quotas/{tenant:path}")
     def remove_quota(tenant: str, _p=_admin) -> dict[str, Any]:

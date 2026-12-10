@@ -17,10 +17,14 @@ import importlib
 import json
 import os
 import sys
+from contextlib import ExitStack, closing
+from dataclasses import asdict
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from . import __version__
+from qdrant_client import QdrantClient
+
+from . import __version__, reembed
 from .config import (
     DEFAULT_CONFIG_PATHS,
     DEFAULT_DECISIONS_MODEL,
@@ -86,6 +90,10 @@ from .vector.qdrant import (
     timestamp_index_schema,
 )
 
+if TYPE_CHECKING:
+    from .server import ServerConfig
+
+
 # -- Progressive tiers --------------------------------------------------------
 # Tiered output budgets let agents pay only for the detail they need.
 # Tier 1: enumerate what's in memory (list view, ~50 tokens).
@@ -97,7 +105,6 @@ TIER_PROFILES: dict[int, dict] = {
     2: {"limit": 5, "snippet_chars": 40, "max_sources": 2},
     3: {"limit": 10, "snippet_chars": 200, "max_sources": 3},
 }
-
 
 def _embedding_model(args: argparse.Namespace) -> str | None:
     return getattr(args, "embedding_model", None)
@@ -1666,6 +1673,38 @@ def cmd_quota_rm(args: argparse.Namespace) -> int:
     return 1
 
 
+class CollectionMissingError(RuntimeError):
+    """A maintenance command requires an existing collection."""
+
+
+def _maintenance_store(collection: str, qdrant: str, **kwargs: Any) -> VectorStore:
+    store = VectorStore(collection=collection, dimension=1, host=qdrant, **kwargs)
+    if not store.collection_exists():
+        raise CollectionMissingError(f"collection '{collection}' does not exist")
+    return store
+
+
+def ensure_text_indexes(collection: str, qdrant: str, fields: list[str]) -> None:
+    store = _maintenance_store(collection, qdrant)
+    for field in fields:
+        store.ensure_text_index(field, scoring=True)
+
+
+def ensure_payload_index(collection: str, qdrant: str, field: str, schema: str) -> str:
+    return _maintenance_store(collection, qdrant).ensure_payload_index(field, schema)
+
+
+def prepare_sparse_backfill(
+    collection: str, qdrant: str, *, text_key: str | None = None,
+) -> VectorStore:
+    if text_key is None:
+        text_key = _payload_schema()[0]
+    store = _maintenance_store(collection, qdrant, sparse_text=True, text_key=text_key)
+    # Only validate the sparse space. The dense dimension is a placeholder.
+    store.ensure_sparse_space(require_backfilled=False)
+    return store
+
+
 def cmd_text_index(args: argparse.Namespace) -> int:
     """Create the full-text payload index the configured text-search mode needs.
 
@@ -1675,13 +1714,11 @@ def cmd_text_index(args: argparse.Namespace) -> int:
     gate_fields = _lexical_gate_fields()
     details = {"collection": args.collection, "fields": gate_fields, "schema": "text"}
     try:
-        store = VectorStore(collection=args.collection, dimension=1, host=args.qdrant)
-        if not store.collection_exists():
-            _audit("collection.text_index", outcome="error", reason="collection_absent", **details)
-            print(f"error: collection '{args.collection}' does not exist", file=sys.stderr)
-            return 1
-        for gate_field in gate_fields:
-            store.ensure_text_index(gate_field, scoring=True)
+        ensure_text_indexes(args.collection, args.qdrant, gate_fields)
+    except CollectionMissingError as e:
+        _audit("collection.text_index", outcome="error", reason="collection_absent", **details)
+        print(f"error: {e}", file=sys.stderr)
+        return 1
     except Exception as e:  # noqa: BLE001
         _audit("collection.text_index", outcome="error", error=type(e).__name__, **details)
         print(f"error: cannot create text index: {e}", file=sys.stderr)
@@ -1729,13 +1766,8 @@ def cmd_payload_index(args: argparse.Namespace) -> int:
         # Construction inside the boundary too: an invalid --qdrant URL
         # raises from the client constructor and must be a CLI error, not a
         # traceback.
-        store = VectorStore(collection=args.collection, dimension=1, host=args.qdrant)
-        if not store.collection_exists():
-            if args.field is not None:
-                _audit("collection.payload_index", outcome="error", reason="collection_absent", **details)
-            print(f"error: collection '{args.collection}' does not exist", file=sys.stderr)
-            return 1
         if args.field is None:
+            store = _maintenance_store(args.collection, args.qdrant)
             indexes = store.payload_indexes()
             if indexes:
                 for name in sorted(indexes):
@@ -1747,7 +1779,12 @@ def cmd_payload_index(args: argparse.Namespace) -> int:
                     "recall without an index scans payloads)"
                 )
             return 0
-        result = store.ensure_payload_index(args.field, args.schema)
+        result = ensure_payload_index(args.collection, args.qdrant, args.field, args.schema)
+    except CollectionMissingError as e:
+        if args.field is not None:
+            _audit("collection.payload_index", outcome="error", reason="collection_absent", **details)
+        print(f"error: {e}", file=sys.stderr)
+        return 1
     except PayloadIndexConflictError as e:
         # The deliberate refusal (usage error) — NOT a backend failure: any
         # other ValueError here can be a genuine server error (auth,
@@ -1832,24 +1869,13 @@ def cmd_sparse_backfill(args: argparse.Namespace) -> int:
     already-populated collection: nothing is re-embedded — only the named
     sparse vector is updated, batch by batch.
     """
-    text_key = _payload_schema()[0]
     details = {"collection": args.collection}
     try:
-        store = VectorStore(
-            collection=args.collection,
-            dimension=1,
-            host=args.qdrant,
-            sparse_text=True,
-            text_key=text_key,
-        )
-        if not store.collection_exists():
-            _audit("collection.sparse_backfill", outcome="error", reason="collection_absent", **details)
-            print(f"error: collection '{args.collection}' does not exist", file=sys.stderr)
-            return 1
-        # Sparse-only ensure: this command runs with a placeholder dense
-        # dimension, so it must never trip the dense-dimension validation.
-        # The backfill-needed refusal is exactly what we're here to resolve.
-        store.ensure_sparse_space(require_backfilled=False)
+        store = prepare_sparse_backfill(args.collection, args.qdrant)
+    except CollectionMissingError as e:
+        _audit("collection.sparse_backfill", outcome="error", reason="collection_absent", **details)
+        print(f"error: {e}", file=sys.stderr)
+        return 1
     except Exception as e:  # noqa: BLE001
         _audit(
             "collection.sparse_backfill",
@@ -3964,6 +3990,109 @@ def cmd_feedback(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_reembed(args: argparse.Namespace) -> int:
+    action = args.reembed_action
+    details = {"source": args.source}
+    if action != "estimate":
+        details.update(target=args.target, provider=args.provider)
+    result: Any
+    try:
+        with ExitStack() as stack:
+            text_key = _payload_schema()[0]
+            source = VectorStore(
+                args.source, dimension=1, host=args.qdrant, text_key=text_key,
+                **_quantization_store_kwargs(args),
+            )
+            stack.callback(source.client.close)
+            if action == "estimate":
+                result = reembed.estimate(
+                    source, text_key, args.price_per_mtok, args.tokens_per_minute,
+                )
+            else:
+                target = VectorStore(args.target, dimension=1, host=args.qdrant, text_key=text_key)
+                stack.callback(target.client.close)
+                provider = get_provider(args.provider, **_provider_kwargs_from_args(args))
+                if action == "run":
+                    migration = reembed.run(
+                        source, target, provider, text_key=text_key, batch_size=args.batch_size,
+                        progress=lambda done, total: print(f"{done}/{total}", file=sys.stderr),
+                    )
+                    result = asdict(migration)
+                else:
+                    source_provider = get_provider(args.source_provider, **args.source_provider_kw)
+                    result = reembed.compare(
+                        args.questions, (source, source_provider), (target, provider),
+                    )
+    except KeyboardInterrupt:
+        if action == "run":
+            _audit("collection.reembed", outcome="aborted", **details)
+            print("Re-embed interrupted. Run the same command to resume.", file=sys.stderr)
+            return 130
+        raise
+    except Exception as e:  # noqa: BLE001 — CLI operation failed
+        if action == "run":
+            _audit("collection.reembed", outcome="error", error=type(e).__name__, **details)
+        print(f"error: {e}", file=sys.stderr)
+        return 1
+    if action == "run":
+        _audit("collection.reembed", **details)
+    print(json.dumps(result, ensure_ascii=False, indent=2))
+    return 0
+
+
+def cmd_alias(args: argparse.Namespace) -> int:
+    setting = args.alias_action == "set"
+    details = {
+        "alias": args.alias,
+        "collection": args.collection,
+        "allow_dimension_change": args.allow_dimension_change,
+        "allow_incomplete": args.allow_incomplete,
+    } if setting else {}
+    try:
+        with closing(QdrantClient(url=args.qdrant)) as client:
+            if setting:
+                reembed.switch_alias(
+                    client, args.alias, args.collection,
+                    allow_dimension_change=args.allow_dimension_change,
+                    allow_incomplete=args.allow_incomplete,
+                )
+                result = {args.alias.strip(): args.collection.strip()}
+            else:
+                result = reembed.aliases(client)
+    except Exception as e:  # noqa: BLE001 — CLI operation failed
+        if setting:
+            _audit("collection.alias", outcome="error", error=type(e).__name__, **details)
+        print(f"error: {e}", file=sys.stderr)
+        return 1
+    if setting:
+        _audit("collection.alias", **details)
+    print(json.dumps(result, ensure_ascii=False, indent=2))
+    return 0
+
+
+def _add_embedding_flags(
+    parser: argparse.ArgumentParser, cfg: Config, *, target: bool = False,
+) -> None:
+    parser.add_argument(
+        "--provider",
+        default=None if target else cfg.embedding.provider,
+        required=target,
+        choices=list_providers(),
+        help="Embedding provider" if target else
+        f"Embedding provider (default: {cfg.embedding.provider})",
+    )
+    parser.add_argument(
+        "--embedding-model",
+        default=None if target else cfg.embedding.model,
+        help="Embedding model override",
+    )
+    parser.add_argument(
+        "--ollama-host",
+        default=cfg.embedding.ollama_host,
+        help="Ollama endpoint for the embedding provider",
+    )
+
+
 def build_parser(config_light: bool = False) -> argparse.ArgumentParser:
     # `config_light` skips loading the stack config (used only to seed arg
     # defaults) so a command that needs no embedding/vector/recall config —
@@ -3993,26 +4122,7 @@ def build_parser(config_light: bool = False) -> argparse.ArgumentParser:
         "--secret-policy", choices=("off", "block"), default=cfg.ingest.secret_policy,
         help="Ingest secret-format policy (default: config/env, otherwise off)",
     )
-    common.add_argument(
-        "--provider",
-        default=cfg.embedding.provider,
-        choices=list_providers(),
-        help=f"Embedding provider (default: {cfg.embedding.provider})",
-    )
-    common.add_argument(
-        "--embedding-model",
-        default=cfg.embedding.model,
-        help="Embedding model override (default: provider default or config value)",
-    )
-    common.add_argument(
-        "--ollama-host",
-        default=cfg.embedding.ollama_host,
-        help=(
-            "Ollama endpoint for the embedding provider, e.g. "
-            "http://192.0.2.10:11434 (default: config/env, then the native "
-            "OLLAMA_HOST variable, then localhost)"
-        ),
-    )
+    _add_embedding_flags(common, cfg)
     common.add_argument(
         "--embedding-batch-size",
         type=_positive_int,
@@ -4037,6 +4147,50 @@ def build_parser(config_light: bool = False) -> argparse.ArgumentParser:
         "--collection", default=cfg.vector.collection, help="Qdrant collection name"
     )
     common.add_argument("--qdrant", default=cfg.vector.host, help="Qdrant URL")
+
+    p_reembed = sub.add_parser("reembed", help="Copy data into a new embedding space")
+    reembed_sub = p_reembed.add_subparsers(dest="reembed_action", required=True)
+    for action in ("estimate", "run", "compare"):
+        command = reembed_sub.add_parser(action)
+        command.add_argument("--source", default=cfg.vector.collection)
+        command.add_argument("--qdrant", default=cfg.vector.host)
+        command.set_defaults(func=cmd_reembed)
+        if action == "estimate":
+            command.add_argument("--price-per-mtok", type=float)
+            command.add_argument("--tokens-per-minute", type=float)
+        else:
+            command.add_argument("--target", required=True)
+            _add_embedding_flags(command, cfg, target=True)
+            command.set_defaults(embedding_timeout=cfg.embedding.timeout)
+            if action == "run":
+                command.add_argument("--batch-size", type=_positive_int, default=cfg.embedding.batch_size)
+            else:
+                command.add_argument("questions", nargs="+")
+                command.set_defaults(
+                    source_provider=cfg.embedding.provider,
+                    source_provider_kw=cfg.embedding_provider_kwargs(),
+                    _quant_rescore=cfg.vector.quantization_rescore,
+                    _quant_oversampling=cfg.vector.quantization_oversampling,
+                    _hnsw_ef=cfg.vector.hnsw_ef,
+                )
+
+    p_alias = sub.add_parser("alias", help="Manage Qdrant collection aliases")
+    alias_sub = p_alias.add_subparsers(dest="alias_action", required=True)
+    for action in ("show", "set"):
+        command = alias_sub.add_parser(action)
+        command.add_argument("--qdrant", default=cfg.vector.host)
+        if action == "set":
+            command.add_argument("alias")
+            command.add_argument("collection")
+            command.add_argument(
+                "--allow-dimension-change", action="store_true",
+                help="Allow different vector dimensions",
+            )
+            command.add_argument(
+                "--allow-incomplete", action="store_true",
+                help="Allow an incomplete re-embed target in an emergency",
+            )
+        command.set_defaults(func=cmd_alias)
 
     p_health = sub.add_parser("health", parents=[common], help="Check stack health")
     p_health.set_defaults(func=cmd_health)
@@ -5014,6 +5168,127 @@ def build_parser(config_light: bool = False) -> argparse.ArgumentParser:
     )
     p_config.set_defaults(func=cmd_config_show)
 
+    def _add_server_recall_flags(
+        parser: argparse.ArgumentParser, *, graph_uri_fallback: str | None = None
+    ) -> None:
+        parser.add_argument(
+            "--memgraph-uri",
+            # `is None`, not `or`: the config layer keeps an explicitly empty
+            # MNEMOSTACK_GRAPH_URI= as "" (graph off), and `or` would re-expand
+            # that to the localhost default, silently re-enabling what the
+            # operator just disabled. Only a never-configured graph gets the
+            # documented server default.
+            default=cfg.graph.uri if cfg.graph.uri is not None else graph_uri_fallback,
+            help='Memgraph bolt URI for the graph retriever ("" disables graph)',
+        )
+        parser.add_argument(
+            "--graph-timeout",
+            type=float,
+            default=cfg.graph.timeout,
+            help="Memgraph connection timeout in seconds (default 5.0)",
+        )
+        parser.add_argument(
+            "--bm25-path",
+            action="append",
+            default=list(cfg.recall.bm25_paths),
+            help="Directory/file to index for the BM25 retriever (can be given multiple times)",
+        )
+        parser.add_argument(
+            "--state-path",
+            default=os.environ.get("MNEMOSTACK_STATE_PATH") or default_state_path(),
+            help="Pipeline state file path",
+        )
+        parser.add_argument(
+            "--auto-record-ior",
+            action="store_true",
+            help="Record returned recall ids for inhibition-of-return state",
+        )
+        parser.add_argument(
+            "--retry-on-weak",
+            action="store_true",
+            help=(
+                "Ask a nearly-empty recall again in other words: paraphrase with "
+                "the answer LLM and merge one more round. Each variant repeats the "
+                "caller's own recall, reranker included, so a weak recall costs up "
+                "to 3 LLM calls (1 paraphrase + 1 rerank per variant) and 2 extra "
+                "retrieval rounds. Env: MNEMOSTACK_RETRY_ON_WEAK"
+            ),
+        )
+        parser.add_argument(
+            "--retry-weak-below",
+            type=int,
+            default=None,
+            help=(
+                "How few results count as weak (default 1: only a recall that returned "
+                "nothing at all). Also settable as MNEMOSTACK_RETRY_WEAK_BELOW."
+            ),
+        )
+        parser.add_argument(
+            "--record-access",
+            action="store_true",
+            help=(
+                "Stamp access_count/last_accessed on every point a recall returns "
+                "(reinforcement for the freshness stage). Turns reads into writes; "
+                "best-effort and fail-open. Env: MNEMOSTACK_RECORD_ACCESS"
+            ),
+        )
+        parser.add_argument(
+            "--access-bonus-max",
+            type=float,
+            default=None,
+            help=(
+                "Ceiling on the freshness stage's access bonus (default 0.25, "
+                f"clamped to {MAX_ACCESS_BONUS_MAX}). 0 removes the access signal from "
+                "ranking entirely — use it if your clients stamp last_accessed "
+                "themselves and you do not want it steering rank. "
+                "Env: MNEMOSTACK_ACCESS_BONUS_MAX"
+            ),
+        )
+        parser.add_argument(
+            "--vector-floor",
+            type=int,
+            default=cfg.recall.vector_floor,
+            help="Append missing top-N raw-vector candidates after fusion/rerank",
+        )
+        parser.add_argument(
+            "--rerank-mode",
+            choices=sorted(RERANK_MODES),
+            default=cfg.recall.rerank_mode,
+            help="LLM reranker contract: relevant_only returns a subset, full_reorder ranks all",
+        )
+        parser.add_argument(
+            "--token-budget",
+            type=int,
+            default=cfg.recall.token_budget,
+            help="Server-wide default recall token budget; per-request token_budget overrides it",
+        )
+        parser.add_argument(
+            "--tenant",
+            default=cfg.recall.tenant,
+            help="Scope every recall to this tenant (default: recall.tenant / MNEMOSTACK_TENANT). Over a multi-tenant collection an unscoped recall fails.",
+        )
+        parser.add_argument(
+            "--allow-cross-tenant",
+            action="store_true",
+            help="Allow an UNSCOPED recall over a multi-tenant collection (no effect while a tenant is set via --tenant / recall.tenant / MNEMOSTACK_TENANT). Also MNEMOSTACK_ALLOW_CROSS_TENANT. Tooling inside the trust boundary; not a security control.",
+        )
+        parser.set_defaults(
+            _quant_rescore=cfg.vector.quantization_rescore,
+            _quant_oversampling=cfg.vector.quantization_oversampling,
+            _hnsw_ef=cfg.vector.hnsw_ef,
+        )
+        parser.add_argument(
+            "--llm",
+            default=cfg.llm.provider,
+            help="LLM provider for answers and LLM reranking (use 'none' to disable)",
+        )
+        parser.add_argument(
+            "--llm-model",
+            default=cfg.llm.model,
+            help="LLM model override (default: provider default or config value)",
+        )
+        parser.set_defaults(_llm_host=cfg.llm.host, _llm_timeout=cfg.llm.timeout)
+
     p_serve = sub.add_parser(
         "serve",
         parents=[common],
@@ -5021,94 +5296,12 @@ def build_parser(config_light: bool = False) -> argparse.ArgumentParser:
     )
     p_serve.add_argument("--host", default="127.0.0.1", help="Bind address (default 127.0.0.1)")
     p_serve.add_argument("--port", type=int, default=8000, help="Port (default 8000)")
-    p_serve.add_argument(
-        "--llm",
-        default=cfg.llm.provider,
-        help="LLM provider for /answer (optional; disables /answer if missing)",
-    )
-    p_serve.add_argument(
-        "--llm-model",
-        default=cfg.llm.model,
-        help="LLM model override (default: provider default or config value)",
-    )
-    p_serve.add_argument(
-        "--memgraph-uri",
-        # `is None`, not `or`: the config layer keeps an explicitly empty
-        # MNEMOSTACK_GRAPH_URI= as "" (graph off), and `or` would re-expand
-        # that to the localhost default, silently re-enabling what the
-        # operator just disabled. Only a never-configured graph gets the
-        # documented server default.
-        default=cfg.graph.uri if cfg.graph.uri is not None else "bolt://localhost:7687",
-        help='Memgraph bolt URI for the graph retriever ("" disables graph)',
-    )
-    p_serve.add_argument(
-        "--graph-timeout",
-        type=float,
-        default=cfg.graph.timeout,
-        help="Memgraph connection timeout in seconds (default 5.0)",
-    )
+    _add_server_recall_flags(p_serve, graph_uri_fallback="bolt://localhost:7687")
     p_serve.add_argument(
         "--qdrant-health-timeout",
         type=int,
         default=cfg.vector.health_timeout,
         help="Qdrant timeout (seconds) for /healthz, /readyz, /status probes (default 2)",
-    )
-    p_serve.add_argument(
-        "--bm25-path",
-        action="append",
-        default=list(cfg.recall.bm25_paths),
-        help="Directory/file to index for the BM25 retriever (can be given multiple times)",
-    )
-    p_serve.add_argument(
-        "--state-path",
-        default=os.environ.get("MNEMOSTACK_STATE_PATH") or default_state_path(),
-        help="Pipeline state file path",
-    )
-    p_serve.add_argument(
-        "--auto-record-ior",
-        action="store_true",
-        help="Record returned recall ids for inhibition-of-return state",
-    )
-    p_serve.add_argument(
-        "--retry-on-weak",
-        action="store_true",
-        help=(
-            "Ask a nearly-empty recall again in other words: paraphrase with "
-            "the answer LLM and merge one more round. Each variant repeats the "
-            "caller's own recall, reranker included, so a weak recall costs up "
-            "to 3 LLM calls (1 paraphrase + 1 rerank per variant) and 2 extra "
-            "retrieval rounds. Env: MNEMOSTACK_RETRY_ON_WEAK"
-        ),
-    )
-    p_serve.add_argument(
-        "--retry-weak-below",
-        type=int,
-        default=None,
-        help=(
-            "How few results count as weak (default 1: only a recall that returned "
-            "nothing at all). Also settable as MNEMOSTACK_RETRY_WEAK_BELOW."
-        ),
-    )
-    p_serve.add_argument(
-        "--record-access",
-        action="store_true",
-        help=(
-            "Stamp access_count/last_accessed on every point a recall returns "
-            "(reinforcement for the freshness stage). Turns reads into writes; "
-            "best-effort and fail-open. Env: MNEMOSTACK_RECORD_ACCESS"
-        ),
-    )
-    p_serve.add_argument(
-        "--access-bonus-max",
-        type=float,
-        default=None,
-        help=(
-            "Ceiling on the freshness stage's access bonus (default 0.25, "
-            f"clamped to {MAX_ACCESS_BONUS_MAX}). 0 removes the access signal from "
-            "ranking entirely — use it if your clients stamp last_accessed "
-            "themselves and you do not want it steering rank. "
-            "Env: MNEMOSTACK_ACCESS_BONUS_MAX"
-        ),
     )
     p_serve.add_argument(
         "--auth",
@@ -5133,41 +5326,7 @@ def build_parser(config_light: bool = False) -> argparse.ArgumentParser:
         ),
     )
     p_serve.add_argument(
-        "--vector-floor",
-        type=int,
-        default=cfg.recall.vector_floor,
-        help="Append missing top-N raw-vector candidates after fusion/rerank",
-    )
-    p_serve.add_argument(
-        "--rerank-mode",
-        choices=sorted(RERANK_MODES),
-        default=cfg.recall.rerank_mode,
-        help="LLM reranker contract: relevant_only returns a subset, full_reorder ranks all",
-    )
-    p_serve.add_argument(
-        "--token-budget",
-        type=int,
-        default=cfg.recall.token_budget,
-        help="Server-wide default recall token budget; per-request token_budget overrides it",
-    )
-    p_serve.add_argument(
         "--reload", action="store_true", help="Enable uvicorn auto-reload (dev only)"
-    )
-    p_serve.add_argument(
-        "--tenant",
-        default=cfg.recall.tenant,
-        help="Scope every recall to this tenant (default: recall.tenant / MNEMOSTACK_TENANT). Over a multi-tenant collection an unscoped recall fails.",
-    )
-    p_serve.add_argument(
-        "--allow-cross-tenant",
-        action="store_true",
-        help="Allow an UNSCOPED recall over a multi-tenant collection (no effect while a tenant is set via --tenant / recall.tenant / MNEMOSTACK_TENANT). Also MNEMOSTACK_ALLOW_CROSS_TENANT. Tooling inside the trust boundary; not a security control.",
-    )
-    p_serve.set_defaults(_llm_host=cfg.llm.host, _llm_timeout=cfg.llm.timeout)
-    p_serve.set_defaults(
-        _quant_rescore=cfg.vector.quantization_rescore,
-        _quant_oversampling=cfg.vector.quantization_oversampling,
-        _hnsw_ef=cfg.vector.hnsw_ef,
     )
     p_serve.set_defaults(func=cmd_serve)
 
@@ -5178,14 +5337,7 @@ def build_parser(config_light: bool = False) -> argparse.ArgumentParser:
     )
     p_inspect.add_argument("--host", default="127.0.0.1", help="Bind address (default 127.0.0.1)")
     p_inspect.add_argument("--port", type=int, default=8100, help="Port (default 8100)")
-    p_inspect.add_argument(
-        "--memgraph-uri",
-        default=cfg.graph.uri,  # None when unconfigured — don't probe a graph that isn't set up
-        help="Memgraph bolt URI (for graph reachability display; omit for no-graph deployments)",
-    )
-    p_inspect.add_argument(
-        "--graph-timeout", type=float, default=cfg.graph.timeout, help="Graph connect timeout (s)"
-    )
+    _add_server_recall_flags(p_inspect)
     p_inspect.add_argument(
         "--qdrant-health-timeout",
         type=int,
@@ -5210,11 +5362,6 @@ def build_parser(config_light: bool = False) -> argparse.ArgumentParser:
         "--quotas-file",
         default=None,
         help="Quota store path (default: $MNEMOSTACK_QUOTAS_FILE or ~/.config/mnemostack/quotas.json)",
-    )
-    p_inspect.set_defaults(
-        _quant_rescore=cfg.vector.quantization_rescore,
-        _quant_oversampling=cfg.vector.quantization_oversampling,
-        _hnsw_ef=cfg.vector.hnsw_ef,
     )
     p_inspect.set_defaults(func=cmd_inspect)
 
@@ -5243,24 +5390,10 @@ def build_parser(config_light: bool = False) -> argparse.ArgumentParser:
     return p
 
 
-def cmd_serve(args: argparse.Namespace) -> int:
-    """Run the FastAPI HTTP server."""
-    try:
-        import uvicorn
-
-        from mnemostack.server import (
-            ServerConfig,
-            _env_bool,
-            _env_int,
-            build_app,
-        )
-    except ImportError as exc:
-        print(
-            f"error: server extra not installed ({exc}). Install with: "
-            "pip install 'mnemostack[server]'",
-            file=sys.stderr,
-        )
-        return 2
+def _server_config_from_args(
+    args: argparse.Namespace, *, graph_health_timeout: float | None = None
+) -> ServerConfig:
+    from mnemostack.server import ServerConfig, _env_bool, _env_int
 
     _schema_text, _schema_ts, _schema_fmt = _payload_schema()
     # CLI wins, env fills in, the default is last — the flag defaults to
@@ -5278,7 +5411,7 @@ def cmd_serve(args: argparse.Namespace) -> int:
         if _weak_below is not None
         else _env_int("MNEMOSTACK_RETRY_WEAK_BELOW", 1)
     )
-    cfg = ServerConfig(
+    return ServerConfig(
         provider_name=args.provider,
         secret_policy=getattr(args, "secret_policy", "off"),
         embedding_model=_embedding_model(args),
@@ -5300,6 +5433,9 @@ def cmd_serve(args: argparse.Namespace) -> int:
         graph_password=_graph_auth(args)["password"],
         graph_database=_graph_auth(args)["database"],
         graph_timeout=args.graph_timeout,
+        graph_health_timeout=(
+            ServerConfig.graph_health_timeout if graph_health_timeout is None else graph_health_timeout
+        ),
         qdrant_health_timeout=args.qdrant_health_timeout,
         bm25_paths=list(args.bm25_path) if args.bm25_path else None,
         vector_floor=max(0, int(args.vector_floor)),
@@ -5315,8 +5451,7 @@ def cmd_serve(args: argparse.Namespace) -> int:
         auto_record_ior=(
             getattr(args, "auto_record_ior", False) or _env_bool("MNEMOSTACK_AUTO_RECORD_IOR")
         ),
-        # getattr, like quotas_file above: cmd_serve is called with
-        # hand-built namespaces (tests, embedders) that predate each new flag.
+        # Hand-built namespaces may predate optional flags.
         record_access=(
             getattr(args, "record_access", False) or _env_bool("MNEMOSTACK_RECORD_ACCESS")
         ),
@@ -5328,8 +5463,8 @@ def cmd_serve(args: argparse.Namespace) -> int:
         # Honor MNEMOSTACK_AUTH_ENABLED too: cmd_serve builds ServerConfig
         # explicitly (never from_env), so without this the documented env toggle
         # would silently leave the endpoints unauthenticated.
-        auth_enabled=args.auth or _env_bool("MNEMOSTACK_AUTH_ENABLED"),
-        keys_file=args.keys_file,
+        auth_enabled=getattr(args, "auth", False) or _env_bool("MNEMOSTACK_AUTH_ENABLED"),
+        keys_file=getattr(args, "keys_file", None),
         quotas_file=getattr(args, "quotas_file", None),
         text_key=_schema_text,
         timestamp_key=_schema_ts,
@@ -5340,6 +5475,23 @@ def cmd_serve(args: argparse.Namespace) -> int:
             p for p in os.environ.get("MNEMOSTACK_RESOLVE_ROOTS", "").split(os.pathsep) if p
         ],
     )
+
+
+def cmd_serve(args: argparse.Namespace) -> int:
+    """Run the FastAPI HTTP server."""
+    try:
+        import uvicorn
+
+        from mnemostack.server import build_app
+    except ImportError as exc:
+        print(
+            f"error: server extra not installed ({exc}). Install with: "
+            "pip install 'mnemostack[server]'",
+            file=sys.stderr,
+        )
+        return 2
+
+    cfg = _server_config_from_args(args)
     app = build_app(cfg)
 
     if args.host == "0.0.0.0":
@@ -5430,7 +5582,6 @@ def cmd_inspect(args: argparse.Namespace) -> int:
         import uvicorn
 
         from mnemostack.inspector import build_inspector_app
-        from mnemostack.server import ServerConfig, _env_bool
     except ImportError as exc:
         print(
             f"error: server extra not installed ({exc}). Install with: "
@@ -5439,39 +5590,8 @@ def cmd_inspect(args: argparse.Namespace) -> int:
         )
         return 2
 
-    _schema_text, _schema_ts, _schema_fmt = _payload_schema()
-    cfg = ServerConfig(
-        provider_name=args.provider,
-        embedding_model=_embedding_model(args),
-        ollama_host=getattr(args, "ollama_host", None),
-        embedding_timeout=getattr(args, "embedding_timeout", None),
-        collection=args.collection,
-        qdrant_url=args.qdrant,
-        graph_uri=args.memgraph_uri,
-        graph_user=_graph_auth(args)["user"],
-        graph_password=_graph_auth(args)["password"],
-        graph_database=_graph_auth(args)["database"],
-        graph_timeout=args.graph_timeout,
-        # The inspector's graph reachability probe uses graph_health_timeout, so
-        # feed the CLI --graph-timeout into it or a slow/remote graph keeps the 1s
-        # default and shows as down.
-        graph_health_timeout=args.graph_timeout,
-        qdrant_health_timeout=args.qdrant_health_timeout,
-        # --auth turns the inspector into an admin console (key/quota management),
-        # requiring an admin key on every /api call. Honor the env toggle too, for
-        # parity with serve / mcp-serve.
-        auth_enabled=getattr(args, "auth", False) or _env_bool("MNEMOSTACK_AUTH_ENABLED"),
-        keys_file=getattr(args, "keys_file", None),
-        quotas_file=getattr(args, "quotas_file", None),
-        text_key=_schema_text,
-        timestamp_key=_schema_ts,
-        timestamp_format=_schema_fmt,
-        **_timestamp_index_kwargs(),
-        text_search=_text_search_mode(),
-        quantization_rescore=getattr(args, "_quant_rescore", None),
-        quantization_oversampling=getattr(args, "_quant_oversampling", None),
-        hnsw_ef=getattr(args, "_hnsw_ef", None),
-    )
+    # The inspector uses --graph-timeout for its reachability probe as well.
+    cfg = _server_config_from_args(args, graph_health_timeout=args.graph_timeout)
     app = build_inspector_app(cfg)
     admin = cfg.auth_enabled
     if args.host == "0.0.0.0":

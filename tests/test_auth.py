@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import errno
 import json
 import os
+import sys
+from types import SimpleNamespace
 
 import pytest
 
@@ -53,6 +56,45 @@ def test_verify_across_instances_reads_from_disk(tmp_path):
     _, key = _store(tmp_path).issue("acme", ["read"])
     # A fresh store instance (e.g. a server process) must resolve it from disk.
     assert _store(tmp_path).verify(key).tenant == "acme"
+
+
+@pytest.mark.parametrize("windows", [False, True])
+def test_usage_update_skips_busy_lock_and_preserves_other_keys(tmp_path, monkeypatch, windows):
+    if not windows:
+        pytest.importorskip("fcntl")
+    writer = FileKeyStore(tmp_path / "keys.json")
+    reader = FileKeyStore(writer.path)
+    first_id, first_key = writer.issue(tenant="alpha", scopes=["read"])
+    second_id, second_key = writer.issue(tenant="beta", scopes=["read"])
+    save = writer._save_usage
+    busy = False
+
+    if windows:
+        from mnemostack import jobs
+
+        def locking(fd, mode, length):
+            assert mode == 1 and length == 1
+            os.fstat(fd)
+            if busy:
+                raise PermissionError(errno.EACCES, "locked")
+
+        monkeypatch.setattr(jobs, "sys", SimpleNamespace(platform="win32"))
+        monkeypatch.setitem(sys.modules, "msvcrt", SimpleNamespace(LK_NBLCK=1, locking=locking))
+
+    def save_while_busy(usage):
+        nonlocal busy
+        busy = True
+        assert reader.verify(second_key).tenant == "beta"
+        assert not writer.usage_path.exists()
+        busy = False
+        save(usage)
+
+    monkeypatch.setattr(writer, "_save_usage", save_while_busy)
+    assert writer.verify(first_key).tenant == "alpha"
+    assert set(writer._load_usage()) == {first_id}
+
+    assert reader.verify(second_key).tenant == "beta"
+    assert set(writer._load_usage()) == {first_id, second_id}
 
 
 def test_scopes_admin_implies_all():
