@@ -14,6 +14,16 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Opt-in SQLite hourly statistics for HTTP and MCP, with an admin inspector overview API.
 - Admin inspector APIs for traced recall and reranker comparison, answer synthesis,
   memory lookup, audited invalidation and deletion, and feedback.
+- Admin web console: search playground with a per-hit score breakdown, record panel,
+  in-page retract and delete dialogs with a change preview, labelled forms, and bundled
+  Geist fonts (SIL OFL 1.1).
+- Memory lookup in the admin inspector returns the memory's file tags and links from the
+  graph, confined to its tenant.
+
+### Changed
+- `/recall`, `/answer` and the admin console reject an `as_of` value that is not a real
+  calendar date or time with 422. Every other form accepted before keeps working.
+- The admin console serves its page and static files with `Cache-Control: no-cache`.
 
 ## [3.7.1] - 2026-12-09
 
