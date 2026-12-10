@@ -124,12 +124,16 @@ class _InspectorApp(FastAPI):
         async def with_headers(scope: Scope, receive: Receive, send: Send) -> None:
             async def send_with_headers(message: Message) -> None:
                 if message["type"] == "http.response.start":
+                    path = scope["path"]
                     headers = (
                         _DOCS_SECURITY_HEADERS
-                        if scope["path"] in _DOCS_PATHS
+                        if path in _DOCS_PATHS
                         else _SECURITY_HEADERS
                     )
-                    MutableHeaders(scope=message).update(headers)
+                    response_headers = MutableHeaders(scope=message)
+                    response_headers.update(headers)
+                    if path == "/" or path.startswith("/static/"):
+                        response_headers["Cache-Control"] = "no-cache"
                 await send(message)
 
             await app(scope, receive, send_with_headers)

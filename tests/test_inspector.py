@@ -67,6 +67,12 @@ def test_index_serves_html(client):
     assert "read-only" in r.text
 
 
+def test_console_cache_control(client):
+    assert client.get("/").headers["Cache-Control"] == "no-cache"
+    assert client.get("/static/app.js").headers["Cache-Control"] == "no-cache"
+    assert "Cache-Control" not in client.get("/api/tenants").headers
+
+
 def test_healthz(client):
     r = client.get("/healthz")
     assert r.status_code == 200 and r.json()["status"] == "ok"

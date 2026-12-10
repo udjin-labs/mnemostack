@@ -29,22 +29,27 @@ function showTab(name){
 // ---- browse ----
 async function loadTenants(){
   const d=await j("/api/tenants?limit=1000");$("#ver").textContent="v"+d.version;
-  const sel=$("#tenant");sel.innerHTML='<option value="">(all / unscoped)</option>';
+  const sel=$("#tenant");sel.innerHTML='<option value="">(unscoped)</option>';
   if(d.ok===false){$("#status").textContent=d.error||"tenant lookup failed";}
   const dl=$("#tenant-ids");dl.textContent="";
   for(const t of d.tenants){const o=document.createElement("option");o.value=t.id;o.textContent=t.id+" ("+t.count+")";sel.appendChild(o);
     const o2=document.createElement("option");o2.value=t.id;dl.appendChild(o2);}
+  // First load only: open on the first tenant that has records instead of the (often empty) unscoped view.
+  if(!TENANT_PICKED){TENANT_PICKED=true;
+    const first=(d.tenants||[]).find(t=>t.count>0);
+    if(first&&!sel.value&&!$("#tenant-manual").value.trim())sel.value=first.id;}
 }
+let TENANT_PICKED=false;
 async function loadOverview(){
   const d=await j("/api/overview?tenant="+encodeURIComponent(tenant()));
   const dep=(ok,label)=>`<div class="card"><b class="${ok===null?'off':ok?'ok':'bad'}">${ok===null?'—':ok?'up':'down'}</b>${label}</div>`;
   $("#cards").innerHTML=
-    `<div class="card"><b>${d.points}</b>points</div>`+
-    `<div class="card"><b>${d.invalidated}</b>invalidated</div>`+
+    `<div class="card"><b>${esc(Number(d.points||0).toLocaleString("en-US"))}</b>points</div>`+
+    `<div class="card"><b>${esc(Number(d.invalidated||0).toLocaleString("en-US"))}</b>retracted</div>`+
     dep(d.qdrant,"qdrant")+dep(d.memgraph,"memgraph (graph)");
 }
 async function loadRecords(){
-  $("#detail").hidden=true;$("#detail").textContent="";$("#status").textContent="loading…";
+  closeInspector();$("#detail").textContent="";$("#status").textContent="loading…";
   const p=new URLSearchParams({tenant:tenant(),limit:"50"});
   if($("#q").value)p.set("q",$("#q").value);
   if($("#filters").value)p.set("filters",$("#filters").value);
@@ -52,15 +57,71 @@ async function loadRecords(){
   if(d.error){$("#status").textContent=d.error;$("#rows").innerHTML="";window._recs={};return;}
   $("#status").textContent=d.records.length+" record(s)"+(d.mode?" · "+d.mode:"");
   $("#rows").innerHTML=d.records.map(r=>
-    `<tr class="${r.invalidated?'stale':''}" data-id="${esc(r.id)}">
-      <td class="mono">${esc(r.id).slice(0,12)}…</td><td>${esc(r.source)}</td>
-      <td class="txt">${esc(r.text).slice(0,300)}</td>
-      <td>${r.invalidated?'<span class="pill">stale</span>':''}</td></tr>`).join("");
+    `<tr class="${r.invalidated?'stale':''}" data-id="${esc(r.id)}" tabindex="0">
+      <td class="c-dot"><span class="dot"></span></td>
+      <td class="txt"><span class="t1">${esc(String(r.text??"").slice(0,300))}</span><span class="t2">${esc(String(r.id).slice(0,12))}…</span></td>
+      <td class="src">${esc(r.source)}</td>
+      <td>${r.invalidated?'<span class="pill retracted">retracted</span>':''}</td></tr>`).join("")
+    ||'<tr><td></td><td colspan="3" class="muted">no records</td></tr>';
   window._recs=Object.fromEntries(d.records.map(r=>[r.id,r]));
 }
-$("#rows").addEventListener("click",e=>{const tr=e.target.closest("tr");if(!tr)return;
-  const r=window._recs[tr.dataset.id];if(!r)return;
-  $("#detail").hidden=false;$("#detail").textContent=JSON.stringify(r,null,2);});
+// ---- browse inspector (drawer beside the list; the list keeps its scroll position) ----
+let INSP_ID=null;
+function openInspector(tr){
+  const r=window._recs&&window._recs[tr.dataset.id];if(!r)return;
+  INSP_ID=r.id;
+  $$("#rows tr").forEach(x=>{const on=x===tr;x.classList.toggle("sel",on);x.setAttribute("aria-selected",on?"true":"false");});
+  $("#detail").hidden=false;$("#detail").textContent=JSON.stringify(r,null,2);
+  if(!$("#b-insp"))return;   // older index.html without the drawer: the JSON view above still works
+  $("#b-id").textContent=String(r.id);
+  $("#b-text").textContent=r.text??"";
+  const dl=$("#b-meta");
+  if(dl){dl.textContent="";const p=r.payload||{};
+    const add=(k,v)=>{if(v==null||v==="")return;dl.append(el("dt","",k),el("dd","",typeof v==="object"?JSON.stringify(v):v));};
+    add("state",r.invalidated?"retracted":"active");add("source",r.source??p.source);add("tenant",p.tenant_id);
+    add("indexed at",p.indexed_at);add("timestamp",p.timestamp);add("session",p.session_id);add("project",p.project);}
+  $("#b-open").hidden=$('nav.tabs button[data-tab="memory"]').hidden;
+  $("#b-insp").hidden=false;
+  loadDrawerGraph(r);
+}
+function factText(f){
+  // Readable one-line form of a graph fact; the API's fact shape is passed through as is.
+  if(f==null||typeof f!=="object")return {main:String(f),extra:""};
+  const pick=(...ks)=>{for(const k of ks)if(f[k]!=null&&f[k]!=="")return [k,f[k]];return null;};
+  const sub=pick("subject","source","from","head","s"),rel=pick("predicate","relation","rel","type","p","edge"),obj=pick("object","target","to","tail","o");
+  const show=v=>typeof v==="object"?(v.name??v.id??JSON.stringify(v)):String(v);
+  const used=new Set([sub,rel,obj].filter(Boolean).map(x=>x[0]));
+  const extra=Object.entries(f).filter(([k,v])=>!used.has(k)&&v!=null&&v!=="").map(([k,v])=>k+" "+show(v)).join(" · ");
+  if(sub&&rel&&obj)return {main:show(sub[1])+"  "+show(rel[1])+"  "+show(obj[1]),extra};
+  return {main:Object.entries(f).filter(([,v])=>v!=null&&v!=="").map(([k,v])=>k+": "+show(v)).join(" · "),extra:""};
+}
+let GRAPH_SEQ=0;
+async function loadDrawerGraph(r){
+  const box=$("#b-graph-box");if(!box)return;
+  const seq=++GRAPH_SEQ;
+  const admin=!$('nav.tabs button[data-tab="memory"]').hidden;
+  box.hidden=!admin;if(!admin)return;
+  const ul=$("#b-graph"),note=$("#b-graph-note");ul.textContent="";note.textContent="loading…";
+  const t=(r.payload||{}).tenant_id||tenant();
+  let d;try{d=await j("/api/console/memory/"+encodeURIComponent(r.id)+memQuery(t));}
+  catch(err){if(seq===GRAPH_SEQ)note.textContent=err.message;return;}
+  if(seq!==GRAPH_SEQ)return;
+  if(!d.graph_lookup_available){note.textContent="Not available yet: the graph has no lookup by memory in this version.";return;}
+  const facts=Array.isArray(d.graph_facts)?d.graph_facts:[];
+  if(!facts.length){note.textContent="none";return;}
+  note.textContent="";
+  facts.forEach(f=>{const x=factText(f);const item=el("li","fact");item.appendChild(el("span","fact-main",x.main));
+    if(x.extra)item.appendChild(el("span","fact-extra mono",x.extra));ul.appendChild(item);});
+}
+function closeInspector(){
+  GRAPH_SEQ++;if($("#b-graph-box"))$("#b-graph-box").hidden=true;
+  if($("#b-insp"))$("#b-insp").hidden=true;$("#detail").hidden=true;INSP_ID=null;
+  $$("#rows tr.sel").forEach(x=>{x.classList.remove("sel");x.removeAttribute("aria-selected");});
+}
+$("#rows").addEventListener("click",e=>{const tr=e.target.closest("tr");if(!tr||!tr.dataset.id)return;openInspector(tr);});
+if($("#b-close"))$("#b-close").addEventListener("click",()=>{const id=INSP_ID;closeInspector();
+  const tr=id!=null&&$$("#rows tr").find(x=>x.dataset.id===String(id));if(tr)tr.focus({preventScroll:true});});
+if($("#b-open"))$("#b-open").addEventListener("click",()=>{if(INSP_ID!=null)openMemory(INSP_ID,tenant());});
 $("#tenant").addEventListener("change",()=>{loadOverview();loadRecords();});
 $("#tenant-manual").addEventListener("change",()=>{loadOverview();loadRecords();});
 $("#go").addEventListener("click",loadRecords);
@@ -140,9 +201,9 @@ async function loadAudit(){
   if(!d.enabled){$("#a-status").textContent="auditing is off — set MNEMOSTACK_AUDIT_FILE and restart";$("#a-rows").innerHTML="";return;}
   $("#a-status").textContent=d.skipped+" unparseable line(s) skipped"+(d.complete===false?" in the part read (earlier lines not checked)":"");
   $("#a-rows").innerHTML=d.events.slice().reverse().map(e=>
-    `<tr><td>${esc((e.ts||"").replace("T"," ").slice(0,19))}</td><td>${esc(e.action)}</td>`+
+    `<tr><td class="ts">${esc((e.ts||"").replace("T"," ").slice(0,19))}</td><td>${esc(e.action)}</td>`+
     `<td>${esc(e.actor)}</td><td>${esc(e.tenant??"")}</td><td>${esc(e.outcome)}</td>`+
-    `<td class="muted">${esc(JSON.stringify(e.details||{}))}</td></tr>`).join("");
+    `<td class="muted details" title="${esc(JSON.stringify(e.details||{}))}">${esc(JSON.stringify(e.details||{}))}</td></tr>`).join("");
 }
 $("#a-refresh").addEventListener("click",()=>loadAudit().catch(e=>{$("#a-status").textContent=e.message;}));
 
@@ -344,6 +405,7 @@ function renderHits(list,hits,query,compact,tenantId){
       if(m.source)meta.appendChild(el("span","",m.source));
       if(isRetracted(m))meta.appendChild(el("span","chip retracted","retracted"));
       body.appendChild(meta);
+      const why=whyBlock(m.id,i+1,m.score);if(why)body.appendChild(why);
     }
     li.appendChild(body);
     if(!compact){
@@ -364,27 +426,98 @@ function renderHits(list,hits,query,compact,tenantId){
   });
   if(!hits.length)list.appendChild(el("li","muted","no results"));
 }
+// ---- score story ----
+// Trace lists are checkpoints in pipeline order: fused (first_pass_fused on a retry), each stage,
+// post_rerank, token budget (budget.before/after), then the weak-recall retry merge (fused).
+// Entries are [id, score] pairs; plain ids or {id, score} objects are read too.
+let LAST_TRACE=null;
+const entryId=x=>Array.isArray(x)?String(x[0]):(x&&typeof x==="object")?String(x.id??x.hit_id??""):String(x);
+const entryScore=x=>{const v=Array.isArray(x)?x[1]:(x&&typeof x==="object")?x.score:null;return v==null||isNaN(Number(v))?null:Number(v);};
+const isList=a=>Array.isArray(a);
+const fmtS=n=>typeof n==="number"?(Math.abs(n)>=100?n.toFixed(1):n.toFixed(4)):String(n);
+function stageChange(a,b){
+  if(!isList(a)||!isList(b))return (b||[]).length+" ranked";
+  const ia=a.map(entryId),ib=b.map(entryId),sa=new Set(ia),sb=new Set(ib);
+  const added=ib.filter(x=>!sa.has(x)).length,dropped=ia.filter(x=>!sb.has(x)).length;
+  if(added&&dropped)return "+"+added+" added, "+dropped+" dropped";
+  if(added)return "+"+added+" added";
+  if(dropped)return b.length+" of "+a.length+" kept";
+  if(ia.some((x,i)=>x!==ib[i]))return "reordered";
+  if(a.some((x,i)=>{const p=entryScore(x),q=entryScore(b[i]);return p!=null&&q!=null&&Math.abs(p-q)>1e-9;}))return "rescored";
+  return "no change";
+}
+function traceCheckpoints(tr){
+  // [{name, list}] in pipeline order, starting after fusion
+  const cps=[];
+  for(const s of tr.stages||[])cps.push({name:s.name,list:s.ranked});
+  if(isList(tr.post_rerank))cps.push({name:"reranker",list:tr.post_rerank});
+  if(tr.budget&&isList(tr.budget.before))cps.push({name:"limit / vector floor",list:tr.budget.before});
+  if(tr.budget&&isList(tr.budget.after))cps.push({name:"token budget",list:tr.budget.after});
+  if(tr.first_pass_fused&&tr.retry_budget&&isList(tr.retry_budget.before))cps.push({name:"retry results",list:tr.retry_budget.before});
+  if(tr.first_pass_fused&&isList(tr.fused))cps.push({name:"retry merge",list:tr.fused});
+  return cps;
+}
+function scoreStory(id,tr){
+  if(!tr)return null;id=String(id);
+  const find=a=>{if(!isList(a))return null;const i=a.findIndex(x=>entryId(x)===id);return i<0?null:{rank:i+1,score:entryScore(a[i])};};
+  const cell=f=>(f.score!=null?fmtS(f.score)+" ":"")+"#"+f.rank;
+  const cps=traceCheckpoints(tr);
+  let start=0,fu=find(tr.first_pass_fused||tr.fused),k0="fused";
+  if(!fu){start=cps.findIndex(cp=>find(cp.list));if(start<0)return null;fu=find(cps[start].list);k0="added by "+cps[start].name;start++;}
+  const found=(tr.retrievers||[]).map(r=>{const f=find(r.ranked);return {k:r.name,v:f?cell(f):"no hit",miss:!f};});
+  const steps=[{k:k0,v:cell(fu)}];let last=fu,quiet=0;
+  for(const cp of cps.slice(start)){
+    const f=find(cp.list);
+    if(!f){if(last){steps.push({k:cp.name,v:"not in list",miss:true});last=null;}continue;}
+    const moved=!last||f.rank!==last.rank;
+    const rescored=last&&f.score!=null&&last.score!=null&&Math.abs(f.score-last.score)>1e-9;
+    if(moved||rescored){steps.push({k:cp.name,v:cell(f)});last=f;}else quiet++;
+  }
+  return {found,steps,quiet,last};
+}
+function whyBlock(id,finalRank,finalScore){
+  const st=scoreStory(id,LAST_TRACE);if(!st)return null;
+  const box=el("div","why");
+  const r1=el("div","why-row");r1.appendChild(el("span","why-k","found by"));
+  st.found.forEach(p=>{const c=el("span","why-cell"+(p.miss?" miss":""));c.append(el("span","",p.k),el("span","mono",p.v));r1.appendChild(c);});
+  const r2=el("div","why-row");r2.appendChild(el("span","why-k","score"));
+  const steps=st.steps.slice();
+  // if the trace's last checkpoint doesn't match the result, end on the result so the story is never wrong
+  const fs=finalScore==null||isNaN(Number(finalScore))?null:Number(finalScore);
+  if(finalRank!=null&&(!st.last||st.last.rank!==finalRank||(fs!=null&&st.last.score!=null&&Math.abs(fs-st.last.score)>1e-6)))
+    steps.push({k:"result",v:(fs!=null?fmtS(fs)+" ":"")+"#"+finalRank});
+  steps.forEach((p,i)=>{if(i)r2.appendChild(el("span","arrow","→"));const c=el("span","why-cell"+(p.miss?" miss":""));c.append(el("span","",p.k),el("span","mono",p.v));r2.appendChild(c);});
+  if(st.quiet)r2.appendChild(el("span","muted small",st.quiet+" step"+(st.quiet>1?"s":"")+" left it unchanged"));
+  box.append(r1,r2);return box;
+}
 function renderTrace(d){
   const tr=d.trace||{};const box=$("#s-stages");box.textContent="";
   const rows=(tr.retrievers||[]).map(r=>({name:r.name,info:(r.ranked||[]).length+" hits"+(r.error?" · "+r.error:""),
     ms:r.latency_ms,bad:!!r.error}));
   const retried=!!tr.first_pass_fused;
   rows.push({name:retried?"fusion (first pass)":"fusion",info:(tr.first_pass_fused||tr.fused||[]).length+" ranked",ms:null,bad:false});
-  (tr.stages||[]).forEach(s=>rows.push({name:"stage: "+s.name,info:(s.ranked||[]).length+" ranked",ms:null,bad:false}));
-  if(tr.post_rerank)rows.push({name:"reranker",info:tr.post_rerank.length+" reordered",ms:null,bad:false});
+  let PRE_RERANK=null;
+  {let prev=tr.first_pass_fused||tr.fused||[],quiet=[];
+   const flush=()=>{if(!quiet.length)return;
+     rows.push({name:quiet.length===1?"stage: "+quiet[0]:quiet.length+" stages",info:"no change",ms:null,bad:false,quiet:true,title:quiet.join(", ")});quiet=[];};
+   (tr.stages||[]).forEach(s=>{const cur=s.ranked||[];const ch=stageChange(prev,cur);prev=cur;
+     if(ch==="no change"){quiet.push(s.name);return;}
+     flush();rows.push({name:"stage: "+s.name,info:ch,ms:null,bad:false});});
+   flush();PRE_RERANK=prev;}
+  if(tr.post_rerank)rows.push({name:"reranker",info:stageChange(PRE_RERANK,tr.post_rerank),ms:null,bad:false});
   else if((d.degraded||[]).some(x=>x.startsWith("reranker")))rows.push({name:"reranker",info:"fell back",ms:null,bad:true});
-  if(tr.budget)rows.push({name:"token budget",info:tr.budget.after.length+" of "+tr.budget.before.length+" kept",ms:null,bad:false});
+  if(tr.budget)rows.push({name:"token budget",info:stageChange(tr.budget.before,tr.budget.after),ms:null,bad:false});
   if(retried){
-    if(tr.retry_budget)rows.push({name:"retry token budget",info:tr.retry_budget.after.length+" of "+tr.retry_budget.before.length+" kept",ms:null,bad:false});
+    if(tr.retry_budget)rows.push({name:"retry token budget",info:stageChange(tr.retry_budget.before,tr.retry_budget.after),ms:null,bad:false});
     rows.push({name:"weak-recall retry merge",info:(tr.fused||[]).length+" ranked",ms:null,bad:false});
   }
   const maxMs=Math.max(1,...rows.map(r=>r.ms||0));
   rows.forEach(r=>{
-    const s=el("div","stage");const row=el("div","row");
+    const s=el("div","stage"+(r.bad?" bad":"")+(r.quiet?" quiet":""));const row=el("div","row");if(r.title)s.title=r.title;
     row.append(el("span","name",r.name),el("span","muted",r.info),el("span","mono muted",r.ms!=null?Math.round(r.ms)+" ms":""));
     s.appendChild(row);
-    if(r.ms!=null||r.bad){const t=el("div","track");const f=el("div","fill"+(r.bad?" bad":""));
-      f.style.width=(r.bad&&r.ms==null?100:Math.max(2,100*(r.ms||0)/maxMs))+"%";t.appendChild(f);s.appendChild(t);}
+    if(r.ms!=null){const t=el("div","track");const f=el("div","fill"+(r.bad?" bad":""));
+      f.style.width=Math.max(2,100*(r.ms||0)/maxMs)+"%";t.appendChild(f);s.appendChild(t);}
     box.appendChild(s);
   });
   const notes=new Set(d.notes||[]);
@@ -405,12 +538,13 @@ async function runSearch(e){
   let d;try{d=await j("/api/console/recall",{method:"POST",body:JSON.stringify(body)});}
   catch(err){if(seq===SEARCH_SEQ){$("#s-status").textContent="";$("#s-err").textContent=err.message;}return;}
   if(seq!==SEARCH_SEQ)return;
-  LAST_SEARCH=body;
+  LAST_SEARCH=body;LAST_TRACE=d.trace||null;
   const notes=new Set(d.notes||[]);const real=(d.degraded||[]).filter(x=>!notes.has(x));
   $("#s-status").textContent=d.results.length+" result(s) · "+Math.round(performance.now()-t0)+" ms"+
     (real.length?" · degraded: "+real.join(", "):"");
   renderHits($("#s-hits"),d.results,body.query,false,body.tenant||"");
   renderTrace(d);
+  const firstHit=$("#s-hits > li:not(.muted)");if(firstHit)firstHit.classList.add("sel");   // show the first hit's scoring
   $("#s-cmpbox").hidden=!d.without_reranker;
   const bNotes=new Set(d.without_reranker_notes||[]);
   const bReal=(d.without_reranker_degraded||[]).filter(x=>!bNotes.has(x));
@@ -453,7 +587,7 @@ async function loadMemory(e){
   if(seq!==MEM_SEQ)return;
   CUR_MEM=d;CUR_TENANT=t;const p=d.payload||{};
   const badges=$("#m-badges");badges.textContent="";
-  badges.appendChild(el("span","chip"+(d.invalidated_at?" retracted":""),d.invalidated_at?"retracted":"active"));
+  badges.appendChild(el("span","chip"+(d.invalidated_at?" retracted":" active"),d.invalidated_at?"retracted":"active"));
   if(p.tenant_id)badges.appendChild(el("span","chip","tenant "+p.tenant_id));
   badges.appendChild(el("span","mono muted",String(d.id)));
   $("#m-text").textContent=d.text??"(no text field)";
@@ -483,27 +617,138 @@ async function memAction(fn,countKey,okText){
 const memUrl=suffix=>"/api/console/memory/"+encodeURIComponent(CUR_MEM.id)+suffix+memQuery(CUR_TENANT);
 async function reloadMemory(){if(!CUR_MEM)return;$("#m-id").value=String(CUR_MEM.id);$("#m-tenant").value=CUR_TENANT;const keep=$("#m-done").textContent;await loadMemory();$("#m-done").textContent=keep;}
 $("#m-form").addEventListener("submit",loadMemory);
-$("#m-retract").addEventListener("click",async()=>{
-  if(!CUR_MEM||!confirm("Retract this memory? It stays stored and can be found with \"include retracted\"."))return;
-  if(await memAction(()=>j(memUrl("/invalidate"),{method:"POST",body:"{}"}),"invalidated","retracted"))await reloadMemory();
+// ---- curation dialog: Retract, Retract with end date, Delete permanently ----
+// One <dialog> (#cur-dialog) for all three; data-action says which is open.
+// It shows the record, a before/after diff of the fields that change and the scope; Delete needs the typed id.
+let CUR_ACTION=null;
+function openCuration(action){
+  if(!CUR_MEM)return;
+  const d=CUR_MEM, p=d.payload||{}, dlg=$("#cur-dialog");
+  const until=$("#m-until").value.trim();
+  if(action==="retract-until"&&!until){$("#m-err").textContent="enter a date";return;}
+  CUR_ACTION={kind:action,until,seq:MEM_SEQ,id:String(d.id)};
+  dlg.dataset.action=action;
+  const title={retract:"Retract memory","retract-until":"Retract with end date",delete:"Delete permanently"}[action];
+  $("#cur-title").textContent=title;
+  $("#cur-id").textContent=String(d.id);
+  const txt=String(d.text??"");$("#cur-text").textContent=txt.length>240?txt.slice(0,240)+"…":txt;
+  const rec=$("#cur-rec");rec.textContent="";
+  const addRec=(k,v)=>{if(v==null||v==="")return;rec.append(el("dt","",k),el("dd","",String(v)));};
+  addRec("tenant",p.tenant_id||CUR_TENANT||"(default scope)");addRec("source",p.source);
+  addRec("state",d.invalidated_at?"retracted":"active");
+  // before/after of the fields this action changes
+  const diff=$("#cur-diff");diff.textContent="";
+  const row=(k,before,after)=>{const r=el("div","diff-row");
+    r.append(el("span","k",k),el("span","old mono",before),el("span","arrow","→"),el("span","new mono",after));diff.appendChild(r);};
+  const impact=$("#cur-impact");impact.textContent="";
+  const li=t=>impact.appendChild(el("li","",t));
+  const scope=p.tenant_id||CUR_TENANT||"the default scope";
+  const nFacts=d.graph_lookup_available&&Array.isArray(d.graph_facts)?d.graph_facts.length:null;
+  $("#cur-warn").hidden=true;$("#cur-typed-row").hidden=true;$("#cur-typed").value="";
+  const btn=$("#cur-confirm");btn.className="primary";btn.disabled=false;
+  if(action==="retract"||action==="retract-until"){
+    row("state",d.invalidated_at?"retracted":"active","retracted");
+    row("invalidated_at",d.invalidated_at||"—","now (set by the server)");
+    if(action==="retract-until")row("valid_until",d.valid_until||"—",until);
+    li("1 memory in "+scope+". Other tenants are not touched.");
+    li("The memory stays stored. Search skips it unless “include retracted” is ticked.");
+    if(nFacts!=null)li(nFacts+" linked graph fact"+(nFacts===1?"":"s")+" (this dialog does not change them).");
+    btn.textContent=action==="retract"?"Retract":"Retract until "+until;
+    btn.className="warn-solid";
+  }else{
+    row("point","stored","deleted");
+    li("Removes 1 memory from "+scope+". Other tenants are not touched.");
+    li("Search will never return it again, with or without “include retracted”.");
+    if(nFacts!=null)li(nFacts+" linked graph fact"+(nFacts===1?"":"s")+".");
+    const w=$("#cur-warn");w.hidden=false;
+    w.textContent="This cannot be undone. Retract keeps the memory and its history; use it unless the data must be gone.";
+    $("#cur-typed-row").hidden=false;
+    btn.textContent="Delete permanently";btn.className="danger-solid";btn.disabled=true;
+  }
+  dlg.showModal();
+  (action==="delete"?$("#cur-typed"):$("#cur-cancel")).focus();
+}
+$("#cur-typed").addEventListener("input",()=>{
+  $("#cur-confirm").disabled=!CUR_ACTION||$("#cur-typed").value.trim()!==CUR_ACTION.id;});
+$("#cur-cancel").addEventListener("click",()=>$("#cur-dialog").close("cancel"));
+$("#cur-dialog").addEventListener("close",()=>{CUR_ACTION=null;$("#cur-dialog").dataset.action="";});
+$("#cur-form").addEventListener("submit",async e=>{
+  e.preventDefault();
+  const a=CUR_ACTION;if(!a||$("#cur-confirm").disabled)return;
+  // the record on screen changed since the dialog opened: do nothing
+  if(a.seq!==MEM_SEQ||!CUR_MEM||String(CUR_MEM.id)!==a.id){$("#cur-dialog").close("stale");return;}
+  $("#cur-confirm").disabled=true;
+  $("#cur-dialog").close("confirm");
+  if(a.kind==="retract"){
+    if(await memAction(()=>j(memUrl("/invalidate"),{method:"POST",body:"{}"}),"invalidated","retracted"))await reloadMemory();
+  }else if(a.kind==="retract-until"){
+    if(await memAction(()=>j(memUrl("/invalidate"),{method:"POST",body:JSON.stringify({valid_until:a.until})}),
+      "invalidated","retracted, valid until "+a.until))await reloadMemory();
+  }else if(a.kind==="delete"){
+    if(await memAction(()=>j(memUrl(""),{method:"DELETE"}),"deleted","deleted")){$("#m-card").hidden=true;$("#m-rawbox").hidden=true;CUR_MEM=null;}
+  }
 });
-$("#m-setuntil").addEventListener("click",async()=>{
-  const v=$("#m-until").value.trim();if(!CUR_MEM||!v){$("#m-err").textContent="enter a date";return;}
-  if(!confirm("This retracts the memory now and records that it was valid until "+v+". Continue?"))return;
-  if(await memAction(()=>j(memUrl("/invalidate"),{method:"POST",body:JSON.stringify({valid_until:v})}),
-    "invalidated","retracted, valid until "+v))await reloadMemory();
-});
+$("#m-retract").addEventListener("click",()=>openCuration("retract"));
+$("#m-setuntil").addEventListener("click",()=>openCuration("retract-until"));
+$("#m-delete").addEventListener("click",()=>openCuration("delete"));
 $("#m-find").addEventListener("click",()=>{
   if(!CUR_MEM)return;showTab("search");
   $("#s-q").value=String(CUR_MEM.text||"").slice(0,200);
   $("#s-tenant").value=CUR_TENANT;$("#s-filters").value="";$("#s-asof").value="";$("#s-inv").checked=!!CUR_MEM.invalidated_at;runSearch();
 });
-$("#m-delete").addEventListener("click",async()=>{
-  if(!CUR_MEM)return;
-  const typed=prompt("This cannot be undone. Type the memory id to delete it permanently:");
-  if(typed===null)return;
-  if(typed.trim()!==String(CUR_MEM.id)){$("#m-err").textContent="id did not match; nothing deleted";return;}
-  if(await memAction(()=>j(memUrl(""),{method:"DELETE"}),"deleted","deleted")){$("#m-card").hidden=true;$("#m-rawbox").hidden=true;CUR_MEM=null;}
+
+
+// ---- keyboard: / search · j/k move · Enter open · Esc close ----
+function activeTab(){const b=$("nav.tabs button.active");return b?b.dataset.tab:"browse";}
+function navRows(){
+  const t=activeTab();
+  if(t==="browse")return $$("#rows tr[data-id]");
+  if(t==="search")return $$("#s-hits > li:not(.muted)");
+  return [];
+}
+function moveSel(step){
+  const rows=navRows();if(!rows.length)return;
+  let i=rows.findIndex(r=>r.classList.contains("sel"));
+  i=i<0?(step>0?0:rows.length-1):Math.max(0,Math.min(rows.length-1,i+step));
+  const r=rows[i];
+  if(activeTab()==="browse"){openInspector(r);r.focus({preventScroll:true});}
+  else{rows.forEach(x=>x.classList.toggle("sel",x===r));r.tabIndex=-1;r.focus({preventScroll:true});}
+  r.scrollIntoView({block:"nearest"});
+}
+function openSel(){
+  const r=navRows().find(x=>x.classList.contains("sel"));if(!r)return;
+  if(activeTab()==="browse"){openInspector(r);return;}
+  const b=[...r.querySelectorAll(".acts button")].find(x=>x.textContent==="Open");if(b)b.click();
+}
+$("#s-hits").addEventListener("click",e=>{
+  if(e.target.closest("button"))return;
+  const li=e.target.closest("li");if(!li||li.classList.contains("muted"))return;
+  $$("#s-hits > li").forEach(x=>x.classList.toggle("sel",x===li));
+});
+document.addEventListener("keydown",e=>{
+  if(e.defaultPrevented||e.metaKey||e.ctrlKey||e.altKey)return;
+  if($("dialog[open]"))return;
+  const t=e.target, tag=(t.tagName||"").toLowerCase();
+  const typing=tag==="input"||tag==="textarea"||tag==="select"||t.isContentEditable;
+  if(e.key==="Escape"){
+    if(typing){t.blur();return;}
+    if($("#b-insp")&&!$("#b-insp").hidden){e.preventDefault();$("#b-close").click();}
+    else if(!$("#detail").hidden&&activeTab()==="browse"){e.preventDefault();closeInspector();}
+    return;
+  }
+  if(typing)return;
+  if(e.key==="/"){
+    const f={browse:"#q",search:"#s-q",memory:"#m-id"}[activeTab()];
+    if(f&&!$(f).closest("[hidden]")){e.preventDefault();$(f).focus();$(f).select();}
+    return;
+  }
+  if(e.key==="j"){e.preventDefault();moveSel(1);return;}
+  if(e.key==="k"){e.preventDefault();moveSel(-1);return;}
+  if(e.key==="Enter"){
+    if(tag==="button"||tag==="a"||tag==="summary")return;   // let the focused control act
+    if(tag==="tr"&&t.dataset.id&&t.closest("#rows")){e.preventDefault();openInspector(t);return;}
+    if(navRows().some(x=>x.classList.contains("sel"))){e.preventDefault();openSel();}
+  }
 });
 
 // ---- boot / auth ----

@@ -2,45 +2,105 @@
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>mnemostack inspector</title>
+<link rel="preload" href="/static/fonts/Geist-Variable.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="stylesheet" href="/static/app.css"></head><body>
-<h1>mnemostack inspector <span class="muted mono" id="ver"></span> <span class="pill" id="mode">read-only</span></h1>
-<div class="bar" id="keybar" hidden>
- <b>admin key required</b>
- <input type="password" id="key" placeholder="admin service key (msk_…)" autocomplete="off">
- <button id="keygo">Unlock</button>
- <span class="err" id="keyerr"></span>
+<div class="app">
+<aside class="rail">
+ <h1 class="brand"><span class="name">mnemostack inspector</span> <span class="muted mono" id="ver"></span> <span class="pill" id="mode">read-only</span></h1>
+ <nav class="tabs" aria-label="Sections">
+  <div class="nav-group"><div class="nav-label">Memory</div>
+   <button data-tab="browse" class="active">Browse</button>
+   <button data-tab="search" hidden>Search</button>
+   <button data-tab="memory" hidden>Memory</button>
+  </div>
+  <div class="nav-group"><div class="nav-label">Operate</div>
+   <button data-tab="overview" hidden>Overview</button>
+   <button data-tab="jobs" hidden>Maintenance</button>
+   <button data-tab="audit" hidden>Audit</button>
+  </div>
+  <div class="nav-group"><div class="nav-label">Access</div>
+   <button data-tab="keys" hidden>Keys</button>
+   <button data-tab="quotas" hidden>Quotas</button>
+  </div>
+ </nav>
+ <div class="rail-foot">
+  <div class="keys-help"><span><kbd>/</kbd> search</span><span><kbd>j</kbd> <kbd>k</kbd> move</span><span><kbd>↵</kbd> open</span><span><kbd>esc</kbd> close</span></div>
+ </div>
+</aside>
+
+<main class="content">
+<div class="keybar" id="keybar" hidden>
+ <div class="kb-card">
+  <h2 class="kb-title">Unlock the console</h2>
+  <p class="kb-text">Paste an admin service key to browse and manage memories. The key stays in this tab's memory only and is forgotten when you reload.</p>
+  <label class="kb-label" for="key">Admin service key</label>
+  <div class="kb-row">
+   <input type="password" id="key" placeholder="msk_…" autocomplete="off" spellcheck="false">
+   <button id="keygo" class="primary">Unlock</button>
+  </div>
+  <span class="err" id="keyerr"></span>
+ </div>
 </div>
-<nav class="tabs">
- <button data-tab="overview" hidden>Overview</button>
- <button data-tab="browse" class="active">Browse</button>
- <button data-tab="search" hidden>Search</button>
- <button data-tab="memory" hidden>Memory</button>
- <button data-tab="keys" hidden>Keys</button>
- <button data-tab="quotas" hidden>Quotas</button>
- <button data-tab="jobs" hidden>Maintenance</button>
- <button data-tab="audit" hidden>Audit</button>
-</nav>
 
 <section id="tab-browse">
- <div class="bar">
-  <label>tenant <select id="tenant"></select></label> <input id="tenant-manual" placeholder="or type a tenant id" size="16">
-  <input type="text" id="q" placeholder="smoke query (vector search) — empty = browse records">
-  <input type="text" id="filters" placeholder='filters JSON e.g. {"source":"notes.md"}'>
-  <button id="go">Search</button>
-  <span class="muted" id="status"></span>
+ <div class="toolbar">
+  <div class="tb-search">
+   <div class="tb-input">
+    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+    <label class="sr" for="q">Search memories</label>
+    <input type="text" id="q" placeholder="Search by meaning, or leave empty to list records" autocomplete="off">
+    <kbd>/</kbd>
+   </div>
+   <button id="go" class="primary">Search</button>
+  </div>
+  <div class="tb-filters">
+   <div class="field">
+    <label class="field-label" for="tenant">Tenant</label>
+    <div class="field-row">
+     <select id="tenant"></select>
+     <label class="sr" for="tenant-manual">Other tenant id (overrides the list)</label>
+     <input id="tenant-manual" placeholder="or another id">
+    </div>
+   </div>
+   <div class="field field-grow">
+    <label class="field-label" for="filters">Payload filter <span class="muted">(JSON, optional)</span></label>
+    <input type="text" id="filters" placeholder='{"source": "notes.md"}'>
+   </div>
+   <span class="muted small mono" id="status"></span>
+  </div>
  </div>
  <div class="cards" id="cards"></div>
- <table><thead><tr><th>id</th><th>source</th><th>text</th><th>state</th></tr></thead>
- <tbody id="rows"></tbody></table>
- <pre id="detail" hidden></pre>
+ <div class="browse-split">
+  <div class="table-wrap">
+   <table><thead><tr><th class="c-dot"><span class="sr">state</span></th><th>memory</th><th>source</th><th>state</th></tr></thead>
+   <tbody id="rows"></tbody></table>
+  </div>
+  <aside class="insp" id="b-insp" aria-label="Record" hidden>
+   <div class="insp-head">
+    <span class="mono" id="b-id"></span>
+    <button type="button" id="b-open" hidden>Open record</button>
+    <button type="button" id="b-close" class="icon" aria-label="Close (Esc)" title="Close (Esc)"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"/></svg></button>
+   </div>
+   <div class="insp-body">
+    <p class="memtext" id="b-text"></p>
+    <dl class="meta" id="b-meta"></dl>
+    <section class="b-graph" id="b-graph-box" aria-label="Graph facts" hidden>
+     <div class="lbl">Graph facts</div>
+     <ul class="facts" id="b-graph"></ul>
+     <div class="muted small" id="b-graph-note"></div>
+    </section>
+    <details class="raw" id="b-raw"><summary>Full record (JSON)</summary><pre id="detail" hidden></pre></details>
+   </div>
+  </aside>
+ </div>
 </section>
 
 <section id="tab-overview" hidden>
- <div class="bar">
-  <label>tenant <input type="text" id="o-tenant" list="tenant-ids" placeholder="all tenants" size="14"></label>
-  <label>range <select id="o-hours"><option value="24">last 24 hours</option><option value="168">last 7 days</option><option value="720">last 30 days</option></select></label>
-  <button type="button" id="o-refresh">Refresh</button>
-  <span class="muted small" id="o-status"></span>
+ <div class="fields panel-flat">
+  <div class="field"><label class="field-label" for="o-tenant">Tenant</label><input type="text" id="o-tenant" list="tenant-ids" placeholder="all tenants"></div>
+  <div class="field"><label class="field-label" for="o-hours">Range</label><select id="o-hours"><option value="24">last 24 hours</option><option value="168">last 7 days</option><option value="720">last 30 days</option></select></div>
+  <div class="field-actions"><button type="button" id="o-refresh">Refresh</button></div>
+  <span class="muted small fields-status" id="o-status"></span>
  </div>
  <div class="panel" id="o-nohist" hidden>
   <b>No history yet.</b> Set <span class="mono">MNEMOSTACK_STATS_FILE</span> to the same path on the server, the MCP server and this console, then restart them. Until then this page shows live status only.
@@ -61,22 +121,30 @@
 </section>
 
 <section id="tab-search" hidden>
- <form class="panel" id="s-form">
-  <div class="bar">
-   <label class="sr" for="s-q">Query</label>
-   <input type="text" id="s-q" class="grow" placeholder="ask the memory as an agent would" autocomplete="off">
+ <form class="toolbar" id="s-form">
+  <div class="tb-search">
+   <div class="tb-input">
+    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+    <label class="sr" for="s-q">Query</label>
+    <input type="text" id="s-q" placeholder="ask the memory as an agent would" autocomplete="off">
+    <kbd>/</kbd>
+   </div>
    <button type="submit" class="primary">Search</button>
    <button type="button" id="s-answer">Answer</button>
   </div>
-  <div class="bar small">
-   <label>tenant <input type="text" id="s-tenant" list="tenant-ids" placeholder="default scope" size="14"></label>
-   <label>limit <input type="number" id="s-limit" value="10" min="1" max="100"></label>
-   <label>as of <input type="text" id="s-asof" placeholder="now (ISO date)" size="16"></label>
-   <label>filters <input type="text" id="s-filters" placeholder='{"source":"notes.md"}' size="22"></label>
-   <label class="chk"><input type="checkbox" id="s-inv">include retracted</label>
-   <label class="chk"><input type="checkbox" id="s-cmp">compare without reranker</label>
+  <div class="tb-filters">
+   <div class="field"><label class="field-label" for="s-tenant">Tenant</label><input type="text" id="s-tenant" list="tenant-ids" placeholder="default scope"></div>
+   <div class="field"><label class="field-label" for="s-limit">Limit</label><input type="number" id="s-limit" value="10" min="1" max="100"></div>
+   <div class="field"><label class="field-label" for="s-asof">As of</label><input type="text" id="s-asof" class="mono" placeholder="now (ISO date)"></div>
+   <div class="field field-grow"><label class="field-label" for="s-filters">Payload filter <span class="muted">(JSON, optional)</span></label><input type="text" id="s-filters" placeholder='{"source":"notes.md"}'></div>
+   <div class="field"><span class="field-label">Options</span>
+    <div class="checks">
+     <label class="chk"><input type="checkbox" id="s-inv">include retracted</label>
+     <label class="chk"><input type="checkbox" id="s-cmp">compare without reranker</label>
+    </div>
+   </div>
   </div>
-  <span class="err" id="s-err"></span>
+  <span class="err tb-err" id="s-err"></span>
  </form>
  <div class="split">
   <div class="main-col">
@@ -103,11 +171,11 @@
 </section>
 
 <section id="tab-memory" hidden>
- <form class="bar" id="m-form">
-  <label>memory id <input type="text" id="m-id" size="38" autocomplete="off"></label>
-  <label>tenant <input type="text" id="m-tenant" list="tenant-ids" placeholder="default scope" size="14"></label>
-  <button type="submit" class="primary">Open</button>
-  <span class="err" id="m-err"></span>
+ <form class="fields panel-flat" id="m-form">
+  <div class="field field-grow"><label class="field-label" for="m-id">Memory id</label><input type="text" id="m-id" class="mono" autocomplete="off" spellcheck="false"></div>
+  <div class="field"><label class="field-label" for="m-tenant">Tenant</label><input type="text" id="m-tenant" list="tenant-ids" placeholder="default scope"></div>
+  <div class="field-actions"><button type="submit" class="primary">Open</button></div>
+  <span class="err fields-status" id="m-err"></span>
  </form>
  <article class="panel" id="m-card" hidden>
   <div class="bar small" id="m-badges"></div>
@@ -117,8 +185,8 @@
   <div class="muted small" id="m-graph"></div>
   <div class="bar actions">
    <button type="button" id="m-retract" class="warn">Retract</button>
-   <label>valid until <input type="text" id="m-until" placeholder="2026-12-31" size="12"></label>
-   <button type="button" id="m-setuntil">Retract with end date</button>
+   <label>valid until <input type="text" id="m-until" class="mono" placeholder="2026-12-31" size="12"></label>
+   <button type="button" id="m-setuntil" class="warn">Retract with end date</button>
    <button type="button" id="m-find">Find in search</button>
    <button type="button" id="m-delete" class="danger">Delete permanently</button>
   </div>
@@ -126,110 +194,154 @@
  <div class="muted small" id="m-done"></div>
  <details class="panel" id="m-rawbox" hidden><summary>Full payload</summary><pre id="m-raw"></pre></details>
 </section>
+<dialog id="cur-dialog" class="dlg" aria-labelledby="cur-title" data-action="">
+ <form id="cur-form" method="dialog">
+  <div class="dlg-head">
+   <h2 id="cur-title"></h2>
+   <div class="mono small muted" id="cur-id"></div>
+  </div>
+  <div class="dlg-body">
+   <div class="dlg-rec">
+    <p class="excerpt" id="cur-text"></p>
+    <dl class="meta" id="cur-rec"></dl>
+   </div>
+   <div class="lbl">Change</div>
+   <div class="diff" id="cur-diff"></div>
+   <div class="lbl">Scope</div>
+   <ul class="impact" id="cur-impact"></ul>
+   <div class="dlg-warn" id="cur-warn" hidden></div>
+   <label class="dlg-field" id="cur-typed-row" hidden>Type the memory id to confirm
+    <input type="text" id="cur-typed" class="mono" autocomplete="off" spellcheck="false">
+   </label>
+  </div>
+  <div class="dlg-foot">
+   <span class="muted small"><kbd>esc</kbd> cancel</span>
+   <button type="button" id="cur-cancel">Cancel</button>
+   <button type="submit" id="cur-confirm" class="primary"></button>
+  </div>
+ </form>
+</dialog>
 <datalist id="tenant-ids"></datalist>
 
 <section id="tab-keys" hidden>
  <form class="panel" id="nt-form">
-  <b>New tenant</b> <span class="muted">(a key and an optional quota in one step)</span>
-  <div class="bar">
-   <input type="text" id="nt-tenant" placeholder="tenant id">
-   <label class="chk"><input type="checkbox" class="nt-scope" value="read" checked>read</label>
-   <label class="chk"><input type="checkbox" class="nt-scope" value="write" checked>write</label>
-   <input type="text" id="nt-label" placeholder="label (optional)" size="14">
-   <input type="text" id="nt-points" placeholder="max_points" size="10">
-   <input type="text" id="nt-rps" placeholder="max_rps" size="8">
-   <button type="submit">Create</button>
-   <span class="err" id="nt-err"></span>
+  <div class="panel-head"><h2 class="h2">New tenant</h2><span class="muted small">A key and an optional quota in one step.</span></div>
+  <div class="fields">
+   <div class="field"><label class="field-label" for="nt-tenant">Tenant id</label><input type="text" id="nt-tenant" class="mono" placeholder="tenant id"></div>
+   <div class="field"><span class="field-label">Scopes</span>
+    <div class="checks">
+     <label class="chk"><input type="checkbox" class="nt-scope" value="read" checked>read</label>
+     <label class="chk"><input type="checkbox" class="nt-scope" value="write" checked>write</label>
+    </div>
+   </div>
+   <div class="field"><label class="field-label" for="nt-label">Label <span class="muted">(optional)</span></label><input type="text" id="nt-label" placeholder="label (optional)"></div>
+   <div class="field"><label class="field-label" for="nt-points">Max points</label><input type="text" id="nt-points" class="mono narrow" placeholder="max_points"></div>
+   <div class="field"><label class="field-label" for="nt-rps">Max requests/s</label><input type="text" id="nt-rps" class="mono narrow" placeholder="max_rps"></div>
+   <div class="field-actions"><button type="submit" class="primary">Create</button></div>
   </div>
+  <span class="err" id="nt-err"></span>
   <div class="plaintext" id="nt-plain" hidden></div>
  </form>
  <div class="panel">
-  <b>Issue a service key</b>
-  <div class="bar">
-   <input type="text" id="k-tenant" placeholder="tenant id">
-   <label class="chk"><input type="checkbox" class="k-scope" value="read" checked>read</label>
-   <label class="chk"><input type="checkbox" class="k-scope" value="write">write</label>
-   <label class="chk"><input type="checkbox" class="k-scope" value="admin">admin</label>
-   <input type="text" id="k-label" placeholder="label (optional)">
-   <button id="k-issue">Issue</button>
-   <span class="err" id="k-err"></span>
+  <div class="panel-head"><h2 class="h2">Issue a service key</h2></div>
+  <div class="fields">
+   <div class="field"><label class="field-label" for="k-tenant">Tenant id</label><input type="text" id="k-tenant" class="mono" placeholder="tenant id"></div>
+   <div class="field"><span class="field-label">Scopes</span>
+    <div class="checks">
+     <label class="chk"><input type="checkbox" class="k-scope" value="read" checked>read</label>
+     <label class="chk"><input type="checkbox" class="k-scope" value="write">write</label>
+     <label class="chk"><input type="checkbox" class="k-scope" value="admin">admin</label>
+    </div>
+   </div>
+   <div class="field"><label class="field-label" for="k-label">Label <span class="muted">(optional)</span></label><input type="text" id="k-label" placeholder="label (optional)"></div>
+   <div class="field-actions"><button id="k-issue" class="primary">Issue</button></div>
   </div>
-  <div class="muted">admin is a <b>global</b> operator scope — full access to every tenant's
+  <span class="err" id="k-err"></span>
+  <div class="muted small">admin is a <b>global</b> operator scope — full access to every tenant's
    keys and quotas, not just the tenant above.</div>
   <div class="plaintext" id="k-plain" hidden></div>
  </div>
+ <div class="table-wrap">
  <table><thead><tr><th>id</th><th>tenant</th><th>scopes</th><th>label</th><th>created</th><th>last used</th><th></th></tr></thead>
  <tbody id="k-rows"></tbody></table>
+ </div>
 </section>
 
 <section id="tab-jobs" hidden>
  <form class="panel" id="j-form">
-  <b>Start a maintenance job</b>
-  <div class="bar">
-   <label>job <select id="j-kind">
+  <div class="panel-head"><h2 class="h2">Start a maintenance job</h2></div>
+  <div class="fields">
+   <div class="field"><label class="field-label" for="j-kind">Job</label><select id="j-kind">
     <option value="text_index">Full-text index</option>
     <option value="payload_index">Payload index</option>
     <option value="sparse_backfill">Sparse vector backfill</option>
     <option value="snapshot">Snapshot</option>
-   </select></label>
-   <label>collection <input type="text" id="j-coll" placeholder="the configured one" size="16"></label>
-   <span id="j-pi" hidden>
-    <label>field <input type="text" id="j-field" placeholder="source" size="12"></label>
-    <label>schema <select id="j-schema"><option>keyword</option><option>integer</option><option>float</option><option>bool</option><option>datetime</option></select></label>
+   </select></div>
+   <div class="field"><label class="field-label" for="j-coll">Collection</label><input type="text" id="j-coll" class="mono" placeholder="the configured one"></div>
+   <span class="field-contents" id="j-pi" hidden>
+    <div class="field"><label class="field-label" for="j-field">Field</label><input type="text" id="j-field" class="mono" placeholder="source"></div>
+    <div class="field"><label class="field-label" for="j-schema">Schema</label><select id="j-schema"><option>keyword</option><option>integer</option><option>float</option><option>bool</option><option>datetime</option></select></div>
    </span>
-   <button type="submit" class="primary">Start</button>
-   <span class="err" id="j-err"></span>
+   <div class="field-actions"><button type="submit" class="primary">Start</button></div>
   </div>
+  <span class="err" id="j-err"></span>
   <div class="muted small">One job runs per collection. Index and snapshot jobs cannot be cancelled once started; a sparse backfill stops between batches.</div>
  </form>
  <section class="panel" id="re-card" aria-label="Change embedding provider">
-  <b>Re-embed into a new collection</b> <span class="muted small">(the live collection keeps serving until you switch the alias)</span>
-  <div class="bar small">
-   <label>price per 1M tokens $ <input type="text" id="re-price" size="6" placeholder="0.02"></label>
-   <label>tokens per minute <input type="text" id="re-tpm" size="9" placeholder="1000000"></label>
-   <button type="button" id="re-est">Estimate</button>
-   <span class="muted" id="re-estout"></span>
+  <div class="panel-head"><h2 class="h2">Re-embed into a new collection</h2><span class="muted small">The live collection keeps serving until you switch the alias.</span></div>
+  <div class="sub-head">1. Estimate the cost</div>
+  <div class="fields">
+   <div class="field"><label class="field-label" for="re-price">Price per 1M tokens ($)</label><input type="text" id="re-price" class="mono narrow" placeholder="0.02"></div>
+   <div class="field"><label class="field-label" for="re-tpm">Tokens per minute</label><input type="text" id="re-tpm" class="mono narrow" placeholder="1000000"></div>
+   <div class="field-actions"><button type="button" id="re-est">Estimate</button></div>
+   <span class="muted fields-status" id="re-estout"></span>
   </div>
-  <div class="bar small">
-   <label>target collection <input type="text" id="re-target" size="18" placeholder="memory_v2"></label>
-   <label>provider <select id="re-provider"><option>openai</option><option>gemini</option><option>ollama</option><option>huggingface</option></select></label>
-   <label>model <input type="text" id="re-model" size="20" placeholder="provider default"></label>
-   <label>host <input type="text" id="re-host" size="20" placeholder="ollama only"></label>
+  <div class="sub-head">2. Choose the target</div>
+  <div class="fields">
+   <div class="field"><label class="field-label" for="re-target">Target collection</label><input type="text" id="re-target" class="mono" placeholder="memory_v2"></div>
+   <div class="field"><label class="field-label" for="re-provider">Provider</label><select id="re-provider"><option>openai</option><option>gemini</option><option>ollama</option><option>huggingface</option></select></div>
+   <div class="field"><label class="field-label" for="re-model">Model</label><input type="text" id="re-model" placeholder="provider default"></div>
+   <div class="field"><label class="field-label" for="re-host">Host</label><input type="text" id="re-host" placeholder="ollama only"></div>
   </div>
-  <div class="bar small">
-   <label class="grow">compare on questions (one per line, up to 20)<br><textarea id="re-qs" rows="3" class="grow"></textarea></label>
+  <div class="field field-wide">
+   <label class="field-label" for="re-qs">Compare on questions <span class="muted">(one per line, up to 20)</span></label>
+   <textarea id="re-qs" rows="3"></textarea>
   </div>
-  <div class="bar">
-   <button type="button" id="re-cmp">Compare search</button>
-   <button type="button" id="re-start" class="primary">Start re-embed</button>
-   <span class="err" id="re-err"></span>
+  <div class="fields">
+   <div class="field-actions"><button type="button" id="re-cmp">Compare search</button></div>
+   <div class="field-actions"><button type="button" id="re-start" class="warn">Start re-embed</button></div>
+   <span class="err fields-status" id="re-err"></span>
   </div>
   <div id="re-cmpout"></div>
-  <div class="bar small">
-   <b>Aliases</b> <span class="mono muted" id="re-aliases"></span>
-   <label>alias <input type="text" id="re-alias" size="12" placeholder="memory_live"></label>
-   <label>points to <input type="text" id="re-to" size="16"></label>
-   <button type="button" id="re-switch" class="warn">Switch alias</button>
+  <div class="sub-head">3. Switch the alias <span class="mono muted" id="re-aliases"></span></div>
+  <div class="fields">
+   <div class="field"><label class="field-label" for="re-alias">Alias</label><input type="text" id="re-alias" class="mono" placeholder="memory_live"></div>
+   <div class="field"><label class="field-label" for="re-to">Points to</label><input type="text" id="re-to" class="mono"></div>
+   <div class="field-actions"><button type="button" id="re-switch" class="warn">Switch alias</button></div>
   </div>
  </section>
+ <div class="table-wrap">
  <table><thead><tr><th>job</th><th>collection</th><th>status</th><th>progress</th><th>started</th><th>finished</th><th>by</th><th>details</th><th></th></tr></thead>
  <tbody id="j-rows"></tbody></table>
+ </div>
 </section>
 
 <section id="tab-quotas" hidden>
  <div class="panel">
-  <b>Set a tenant quota</b> <span class="muted">(blank = leave unchanged; sets only what you fill)</span>
-  <div class="bar">
-   <input type="text" id="q-tenant" placeholder="tenant id">
-   <input type="text" id="q-points" placeholder="max_points" size="10">
-   <input type="text" id="q-rps" placeholder="max_rps" size="8">
-   <input type="text" id="q-burst" placeholder="burst" size="6">
-   <button id="q-set">Set</button>
-   <span class="err" id="q-err"></span>
+  <div class="panel-head"><h2 class="h2">Set a tenant quota</h2><span class="muted small">Blank fields stay unchanged; only what you fill is set.</span></div>
+  <div class="fields">
+   <div class="field"><label class="field-label" for="q-tenant">Tenant id</label><input type="text" id="q-tenant" class="mono" placeholder="tenant id"></div>
+   <div class="field"><label class="field-label" for="q-points">Max points</label><input type="text" id="q-points" class="mono narrow" placeholder="max_points"></div>
+   <div class="field"><label class="field-label" for="q-rps">Max requests/s</label><input type="text" id="q-rps" class="mono narrow" placeholder="max_rps"></div>
+   <div class="field"><label class="field-label" for="q-burst">Burst</label><input type="text" id="q-burst" class="mono narrow" placeholder="burst"></div>
+   <div class="field-actions"><button id="q-set" class="primary">Set</button></div>
   </div>
+  <span class="err" id="q-err"></span>
  </div>
+ <div class="table-wrap">
  <table><thead><tr><th>tenant</th><th>max_points</th><th>max_rps</th><th>burst</th><th></th></tr></thead>
  <tbody id="q-rows"></tbody></table>
+ </div>
 </section>
 
 <section id="tab-audit" hidden>
@@ -237,8 +349,11 @@
   <button id="a-refresh">Refresh</button>
   <span class="muted" id="a-status"></span>
  </div>
+ <div class="table-wrap">
  <table><thead><tr><th>time</th><th>action</th><th>actor</th><th>tenant</th><th>outcome</th><th>details</th></tr></thead>
  <tbody id="a-rows"></tbody></table>
+ </div>
 </section>
-
+</main>
+</div>
 <script src="/static/app.js"></script></body></html>
