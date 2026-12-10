@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 import json
 import random
+from unittest.mock import Mock
 
 import pytest
 
@@ -17,11 +18,14 @@ pytest.importorskip("fastapi")
 from fastapi.testclient import TestClient
 from test_remote_ingest import _CountingEmbedding, _ingest_app, _mem_store
 
+from mnemostack.embeddings.roles import EmbeddingSpaceError
 from mnemostack.ingest import IngestItem, Ingestor, ingest_remote_items, stable_chunk_id
+from mnemostack.quotas import QuotaExceededError
 from mnemostack.remote_windows import (
     WINDOW_MEMBERS_KEY,
     WINDOWED_KEY,
     sync_source_windows,
+    sync_written,
     window_chunk_id,
 )
 
@@ -219,6 +223,44 @@ def test_store_failure_in_the_window_step_does_not_fail_the_memories(monkeypatch
     results = _write(store, emb, _items(n=3))
     assert [r.status for r in results] == ["stored"] * 3
     assert results.windows.complete is False and results.windows.reason == "error"
+
+
+@pytest.mark.parametrize(("error", "reason", "bill_failed_batch"), [
+    (RuntimeError("upsert failed"), "error", True),
+    (QuotaExceededError("acme", 6, 7), "quota", True),
+    (EmbeddingSpaceError("wrong space"), "error", False),
+])
+def test_meter_counts_only_attempted_window_batches(monkeypatch, error, reason, bill_failed_batch):
+    import mnemostack.remote_windows as rw
+
+    attempts = []
+
+    class SingleWindowIngestor(Ingestor):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, batch_size=1, **kwargs)
+
+        def _flush(self, batch, stats):
+            attempts.append(len(batch[0][1].text))
+            if stats.ids:
+                raise error
+            super()._flush(batch, stats)
+
+    store, emb = _mem_store(), _CountingEmbedding()
+    items = _items()
+    results = _write(store, emb, items, size=1, tenant="acme")
+    rollup = Mock()
+    monkeypatch.setattr(rw, "Ingestor", SingleWindowIngestor)
+    outcome = sync_written(
+        emb, store, items, results, tenant="acme", window_size=3,
+        max_points=None, text_key="text", rollup=rollup,
+    )
+    assert not outcome.complete and outcome.reason == reason
+    assert len(_windows(store)) == 1
+    assert len(attempts) == 2
+    billable = attempts if bill_failed_batch else attempts[:1]
+    assert [entry.args for entry in rollup.record_embedding.call_args_list] == [
+        ("acme", chars) for chars in billable
+    ]
 
 
 # ------------------------------------------------------ ambiguous positions

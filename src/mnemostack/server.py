@@ -23,12 +23,14 @@ from __future__ import annotations
 import logging
 import math
 import os
+import re
 import threading
 import time
 import weakref
+from collections.abc import Iterable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from functools import partial
 from types import SimpleNamespace
 from typing import Annotated, Any, Literal
@@ -166,6 +168,42 @@ def _env_bool(name: str, default: bool = False) -> bool:
 # ----- Request / response models -----
 
 
+_AS_OF_DATE = re.compile(
+    r"(?P<year>[0-9]{4})(?:(?P<dash>-?)(?:"
+    r"(?P<month>[0-9]{2})(?:(?P=dash)(?P<day>[0-9]{2}))?"
+    r"|W(?P<week>[0-9]{2})(?:(?P=dash)(?P<weekday>[1-7]))?))?"
+)
+_AS_OF_CLOCK = r"(?:[01][0-9]|2[0-3])(?:(?:[0-5][0-9]){1,2}|(?::[0-5][0-9]){1,2})?"
+_AS_OF_TIME = re.compile(
+    rf"[\s\S](?:{_AS_OF_CLOCK}(?:[.,][0-9]+)?|24(?:00(?:00)?|:00(?::00)?)(?:[.,]0+)?)"
+    rf"(?:[Zz]|[+-]{_AS_OF_CLOCK}(?:[.,][0-9]+)?)?"
+)
+
+
+def _validate_as_of(value: str | None) -> str | None:
+    if value is None:
+        return None
+    # Validate components directly because fromisoformat accepts different
+    # precisions and offset spellings across supported Python versions.
+    match = _AS_OF_DATE.match(value)
+    try:
+        if match is None:
+            raise ValueError
+        year = int(match["year"])
+        if match["week"] is not None:
+            date.fromisocalendar(year, int(match["week"]), int(match["weekday"] or "1"))
+        else:
+            date(year, int(match["month"] or "1"), int(match["day"] or "1"))
+        if match.end() != len(value) and _AS_OF_TIME.fullmatch(value, match.end()) is None:
+            raise ValueError
+    except ValueError:
+        raise ValueError("as_of must be a valid ISO-8601 date or datetime") from None
+    return value
+
+
+AsOf = Annotated[str | None, AfterValidator(_validate_as_of)]
+
+
 class RecallRequest(BaseModel):
     query: str = Field(..., min_length=1, description="Natural language query.")
     limit: int = Field(10, ge=1, le=100, description="Top-K memories to return.")
@@ -210,7 +248,7 @@ class RecallRequest(BaseModel):
         False,
         description="Include facts marked stale (default: invalidated facts are hidden).",
     )
-    as_of: str | None = Field(
+    as_of: AsOf = Field(
         None,
         description=(
             "Point-in-time recall (ISO-8601): return facts valid at this "
@@ -236,7 +274,7 @@ class AnswerRequest(BaseModel):
     include_invalidated: bool = Field(
         False, description="Include facts marked stale (same contract as /recall)."
     )
-    as_of: str | None = Field(
+    as_of: AsOf = Field(
         None, description="Point-in-time recall (ISO-8601); same contract as /recall."
     )
 
@@ -1355,6 +1393,27 @@ def _delete_memories(
     )
 
 
+def _feedback(
+    req: FeedbackRequest, tenant: str | None, *, stages: Iterable[Any]
+) -> FeedbackResponse:
+    try:
+        outcome = apply_feedback(
+            stages,
+            hit_id=req.hit_id,
+            signal=req.signal,
+            query=req.query,
+            query_type=req.query_type,
+            source=req.source,
+            sources=req.sources,
+            reward=req.reward,
+            tenant=tenant,
+        )
+    except Exception as exc:
+        log.exception("feedback endpoint failed")
+        raise HTTPException(status_code=500, detail="feedback failed") from exc
+    return FeedbackResponse(**outcome.to_dict())
+
+
 def build_app(config: ServerConfig | None = None) -> FastAPI:
     cfg = config or ServerConfig.from_env()
     rollup = HourlyStats(cfg.stats_file)
@@ -2345,25 +2404,7 @@ def build_app(config: ServerConfig | None = None) -> FastAPI:
         learning state (Q-table, IoR log) it updates is partitioned by the key's
         tenant, so one tenant's feedback can't shift another tenant's ranking.
         """
-        return _feedback(req, _tenant_of(principal))
-
-    def _feedback(req: FeedbackRequest, tenant: str | None) -> FeedbackResponse:
-        try:
-            outcome = apply_feedback(
-                pipeline,
-                hit_id=req.hit_id,
-                signal=req.signal,
-                query=req.query,
-                query_type=req.query_type,
-                source=req.source,
-                sources=req.sources,
-                reward=req.reward,
-                tenant=tenant,
-            )
-        except Exception as exc:
-            log.exception("feedback endpoint failed")
-            raise HTTPException(status_code=500, detail="feedback failed") from exc
-        return FeedbackResponse(**outcome.to_dict())
+        return _feedback(req, _tenant_of(principal), stages=pipeline)
 
     # This gate is used only by async routes on the app's event loop. Waiters
     # retain their lock; idle tenants do not accumulate entries indefinitely.
@@ -2812,7 +2853,7 @@ def build_app(config: ServerConfig | None = None) -> FastAPI:
         answer=_answer,
         answer_available=answer_gen is not None,
         resolve=_resolve,
-        feedback=_feedback,
+        feedback=partial(_feedback, stages=pipeline),
         invalidate=partial(_invalidate, store=store, windows_on=cfg.remote_window_size > 1),
         delete_memories=partial(_delete_memories, store=store, windows_on=cfg.remote_window_size > 1),
     )

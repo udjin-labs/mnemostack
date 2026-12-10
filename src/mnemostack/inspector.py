@@ -37,7 +37,7 @@ import os
 import sqlite3
 import threading
 from collections.abc import Callable
-from contextlib import closing
+from contextlib import asynccontextmanager, closing
 from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Annotated, Any, cast
@@ -69,12 +69,15 @@ from mnemostack.embeddings.roles import (
     SpaceGuard,
     embed_query_via,
 )
+from mnemostack.graph.factory import make_graph_store
 from mnemostack.ingest import coerce_point_ids, validate_remote_ids
 from mnemostack.jobs import JobConflictError, JobLockError, JobRunner, default_jobs_path
 from mnemostack.recall.filters import validate_filters
+from mnemostack.recall.pipeline import FileStateStore, InhibitionOfReturn, QLearningReranker
 from mnemostack.server import (
     AnswerRequest,
     AnswerResponse,
+    AsOf,
     DeleteMemoriesRequest,
     DeleteMemoriesResponse,
     FeedbackRequest,
@@ -84,6 +87,7 @@ from mnemostack.server import (
     RecallRequest,
     ServerConfig,
     _delete_memories,
+    _feedback,
     _invalidate,
     _make_probe_client,
     build_app,
@@ -216,7 +220,7 @@ class _ConsoleQuery(BaseModel):
     query: str = Field(..., min_length=1)
     tenant: str | None = Field(None, min_length=1)
     limit: int = Field(10, ge=1, le=100)
-    as_of: str | None = None
+    as_of: AsOf = None
     include_invalidated: bool = False
     filters: Annotated[dict[str, Any] | None, AfterValidator(validate_filters)] = None
 
@@ -330,7 +334,33 @@ def build_inspector_app(config: ServerConfig | None = None) -> FastAPI:
             return str(e)
         return None
 
-    app = _InspectorApp(title="mnemostack inspector", version=__version__)
+    graph: Any = None
+    graph_lock = threading.Lock()
+
+    def _get_graph(uri: str) -> Any:
+        nonlocal graph
+        with graph_lock:
+            if graph is None:
+                graph = make_graph_store(
+                    uri,
+                    timeout=cfg.graph_timeout,
+                    user=cfg.graph_user,
+                    password=cfg.graph_password,
+                    database=cfg.graph_database,
+                )
+            return graph
+
+    @asynccontextmanager
+    async def lifespan(app: FastAPI):
+        nonlocal graph
+        try:
+            yield
+        finally:
+            if graph is not None:
+                graph.close()
+                graph = None
+
+    app = _InspectorApp(title="mnemostack inspector", version=__version__, lifespan=lifespan)
     app.mount("/static", StaticFiles(directory=_STATIC), name="static")
 
     def _extract_key(authorization: str | None, x_api_key: str | None) -> str | None:
@@ -504,7 +534,7 @@ def build_inspector_app(config: ServerConfig | None = None) -> FastAPI:
         )
         if payload is None:
             raise HTTPException(status_code=404, detail="memory not found")
-        return {
+        result = {
             "id": str(point_id),
             "text": payload.get(cfg.text_key or "text", payload.get("text", "")),
             "payload": payload,
@@ -514,6 +544,22 @@ def build_inspector_app(config: ServerConfig | None = None) -> FastAPI:
             "graph_facts": [],
             "graph_lookup_available": False,
         }
+        if cfg.graph_uri:
+            source = payload.get("source")
+            index_root = payload.get("index_root")
+            try:
+                # Markdown uses the corpus-relative source as the graph file name.
+                result["graph_facts"] = _get_graph(cfg.graph_uri).memory_file_facts(
+                    str(point_id),
+                    path=source if isinstance(source, str) else None,
+                    index_root=index_root if isinstance(index_root, str) else None,
+                    tenant=scope,
+                )
+                result["graph_lookup_available"] = True
+            except Exception as exc:
+                log.warning("memory graph lookup failed: %s", exc)
+                result["graph_error"] = str(exc) or type(exc).__name__
+        return result
 
     @app.post("/api/console/memory/{id}/invalidate", response_model=InvalidateResponse)
     def console_invalidate(
@@ -571,7 +617,12 @@ def build_inspector_app(config: ServerConfig | None = None) -> FastAPI:
             req = FeedbackRequest(
                 hit_id=str(point_id), **body.model_dump(exclude={"tenant", "hit_id"})
             )
-            result = _get_console().feedback(req, scope)
+            state_store = FileStateStore(cfg.state_path)
+            stages = (
+                QLearningReranker(state_store=state_store),
+                InhibitionOfReturn(state_store=state_store),
+            )
+            result = _feedback(req, scope, stages=stages)
         except Exception:
             _audit_evt(
                 "memory.feedback", principal=_p, tenant=scope, hit_id=point_id,

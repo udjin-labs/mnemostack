@@ -95,6 +95,16 @@ function factText(f){
   if(sub&&rel&&obj)return {main:show(sub[1])+"  "+show(rel[1])+"  "+show(obj[1]),extra};
   return {main:Object.entries(f).filter(([,v])=>v!=null&&v!=="").map(([k,v])=>k+": "+show(v)).join(" · "),extra:""};
 }
+// Message for the graph-facts area, or "" when there are facts to list.
+function graphNote(d){
+  if(d.graph_error)return "Graph lookup failed: "+d.graph_error;
+  if(!d.graph_lookup_available)return "No graph configured.";
+  return Array.isArray(d.graph_facts)&&d.graph_facts.length?"":"none";
+}
+function renderFacts(ul,facts){
+  (facts||[]).forEach(f=>{const x=factText(f);const item=el("li","fact");item.appendChild(el("span","fact-main",x.main));
+    if(x.extra)item.appendChild(el("span","fact-extra mono",x.extra));ul.appendChild(item);});
+}
 let GRAPH_SEQ=0;
 async function loadDrawerGraph(r){
   const box=$("#b-graph-box");if(!box)return;
@@ -106,12 +116,8 @@ async function loadDrawerGraph(r){
   let d;try{d=await j("/api/console/memory/"+encodeURIComponent(r.id)+memQuery(t));}
   catch(err){if(seq===GRAPH_SEQ)note.textContent=err.message;return;}
   if(seq!==GRAPH_SEQ)return;
-  if(!d.graph_lookup_available){note.textContent="Not available yet: the graph has no lookup by memory in this version.";return;}
-  const facts=Array.isArray(d.graph_facts)?d.graph_facts:[];
-  if(!facts.length){note.textContent="none";return;}
-  note.textContent="";
-  facts.forEach(f=>{const x=factText(f);const item=el("li","fact");item.appendChild(el("span","fact-main",x.main));
-    if(x.extra)item.appendChild(el("span","fact-extra mono",x.extra));ul.appendChild(item);});
+  const msg=graphNote(d);if(msg){note.textContent=msg;return;}
+  note.textContent="";renderFacts(ul,d.graph_facts);
 }
 function closeInspector(){
   GRAPH_SEQ++;if($("#b-graph-box"))$("#b-graph-box").hidden=true;
@@ -454,7 +460,7 @@ function traceCheckpoints(tr){
   if(tr.budget&&isList(tr.budget.before))cps.push({name:"limit / vector floor",list:tr.budget.before});
   if(tr.budget&&isList(tr.budget.after))cps.push({name:"token budget",list:tr.budget.after});
   if(tr.first_pass_fused&&tr.retry_budget&&isList(tr.retry_budget.before))cps.push({name:"retry results",list:tr.retry_budget.before});
-  if(tr.first_pass_fused&&isList(tr.fused))cps.push({name:"retry merge",list:tr.fused});
+  if(tr.first_pass_fused&&isList(tr.fused))cps.push({name:tr.retry_budget?"retry token budget":"retry merge",list:tr.fused});
   return cps;
 }
 function scoreStory(id,tr){
@@ -476,7 +482,12 @@ function scoreStory(id,tr){
   return {found,steps,quiet,last};
 }
 function whyBlock(id,finalRank,finalScore){
-  const st=scoreStory(id,LAST_TRACE);if(!st)return null;
+  let st=scoreStory(id,LAST_TRACE);
+  if(!st){if(!LAST_TRACE||finalRank==null)return null;
+    // not in any trace checkpoint: added after the reranker by the limit / vector floor step
+    st={found:(LAST_TRACE.retrievers||[]).map(r=>{const i=isList(r.ranked)?r.ranked.findIndex(x=>entryId(x)===String(id)):-1;
+      return {k:r.name,v:i<0?"no hit":(entryScore(r.ranked[i])!=null?fmtS(entryScore(r.ranked[i]))+" ":"")+"#"+(i+1),miss:i<0};}),
+      steps:[{k:"added after the reranker",v:"vector floor"}],quiet:0,last:null};}
   const box=el("div","why");
   const r1=el("div","why-row");r1.appendChild(el("span","why-k","found by"));
   st.found.forEach(p=>{const c=el("span","why-cell"+(p.miss?" miss":""));c.append(el("span","",p.k),el("span","mono",p.v));r1.appendChild(c);});
@@ -596,10 +607,8 @@ async function loadMemory(e){
   add("source",p.source);add("timestamp",p.timestamp);add("indexed at",p.indexed_at);
   add("valid from",d.valid_from);add("valid until",d.valid_until);add("retracted at",d.invalidated_at);
   add("platform",p.platform);add("session",p.session_id);add("project",p.project);
-  $("#m-graph").textContent=d.graph_lookup_available?(d.graph_facts.length?"":"none"):
-    "Not available yet: the graph has no lookup by memory in this version.";
-  if(d.graph_lookup_available&&d.graph_facts.length){
-    $("#m-graph").textContent=d.graph_facts.map(f=>JSON.stringify(f)).join("\n");}
+  {const g=$("#m-graph");g.textContent="";const note=graphNote(d);
+   if(note)g.textContent=note;else{const ul=el("ul","facts");renderFacts(ul,d.graph_facts);g.appendChild(ul);}}
   $("#m-retract").disabled=!!d.invalidated_at;
   $("#m-raw").textContent=JSON.stringify(p,null,2);
   $("#m-card").hidden=false;$("#m-rawbox").hidden=false;

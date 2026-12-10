@@ -1,5 +1,7 @@
 """Re-embedding with a fake provider and in-memory Qdrant."""
 
+import sqlite3
+from contextlib import closing
 from copy import copy
 from threading import Event
 from types import SimpleNamespace
@@ -371,6 +373,36 @@ def test_switch_alias_validates_target_and_dimension(stores):
     assert reembed.aliases(client) == {"live": target.collection}
 
 
+def test_switch_alias_without_provenance_does_not_need_a_jobs_directory(stores, tmp_path):
+    source, _ = stores
+    blocked = tmp_path / "blocked"
+    blocked.touch()
+    reembed.switch_alias(source.client, "live", source.collection, jobs_path=blocked / "jobs.sqlite")
+    assert reembed.aliases(source.client) == {"live": source.collection}
+
+
+@pytest.mark.parametrize("provenance_error", [False, True])
+def test_switch_alias_locks_target_with_job_provenance(stores, tmp_path, monkeypatch, provenance_error):
+    source, _ = stores
+    path = tmp_path / "jobs.sqlite"
+    if provenance_error:
+        from mnemostack import jobs
+
+        def unavailable(*_args):
+            raise sqlite3.OperationalError("database is locked")
+
+        monkeypatch.setattr(jobs, "has_reembed_job", unavailable)
+    else:
+        with closing(sqlite3.connect(path)) as db, db:
+            db.execute("CREATE TABLE jobs (kind TEXT, collection TEXT)")
+            db.execute("INSERT INTO jobs VALUES ('reembed', ?)", (source.collection,))
+    with reembed._target_lock(source.collection, path):
+        with pytest.raises(reembed.ReembedBusyError):
+            reembed.switch_alias(source.client, "live", source.collection, jobs_path=path)
+    reembed.switch_alias(source.client, "live", source.collection, jobs_path=path)
+    assert reembed.aliases(source.client) == {"live": source.collection}
+
+
 def test_compare_uses_query_paths_and_returns_ranked_ids_and_texts(stores):
     source, target = stores
     new_provider = FakeProvider()
@@ -443,7 +475,7 @@ def test_reconcile_replays_source_changes_during_copy(stores):
     ]["completed"] is True
 
 
-def test_reconcile_keeps_flat_dotted_text_and_existing_source_ids(stores):
+def test_reconcile_deletes_missing_text_and_preserves_flat_dotted_text(stores):
     source, target = stores
     client = source.client
     for point_id in (11, 33, 51):
@@ -455,10 +487,10 @@ def test_reconcile_keeps_flat_dotted_text_and_existing_source_ids(stores):
     assert target.count() == 3
     client.overwrite_payload(source.collection, {}, [11])
     client.delete(source.collection, [33])
-    assert reembed.run(source, target, provider, **options) == reembed.ReembedResult(1, 1, deleted=1)
+    assert reembed.run(source, target, provider, **options) == reembed.ReembedResult(1, 1, deleted=2)
     points, _ = client.scroll(target.collection)
     assert {point.id: point.payload["body.text"] for point in points} == {
-        11: "text 11", 51: "text 51",
+        51: "text 51",
     }
 
 
@@ -475,8 +507,12 @@ def test_cutover_holds_target_lock_through_alias_update(stores, monkeypatch, tmp
         with pytest.raises(reembed.ReembedBusyError, match="alias update in progress"):
             reembed.run(source, target, provider, **options)
 
+    marker_reads = []
+
     def read_marker(collection):
-        assert_busy()
+        if marker_reads:
+            assert_busy()
+        marker_reads.append(collection)
         return get_collection(collection)
 
     def update(**kwargs):
@@ -486,6 +522,7 @@ def test_cutover_holds_target_lock_through_alias_update(stores, monkeypatch, tmp
     monkeypatch.setattr(client, "get_collection", read_marker)
     monkeypatch.setattr(client, "update_collection_aliases", update)
     reembed.switch_alias(client, "live", target.collection, jobs_path=options["jobs_path"])
+    assert marker_reads == [target.collection, target.collection]
     assert reembed.aliases(client) == {"live": target.collection}
 
 

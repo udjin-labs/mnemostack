@@ -492,17 +492,20 @@ def _create(
     try:
         # `_flush`, not `ingest`: the ids are those of the window id space.
         for start in range(0, len(planned), ingestor.batch_size):
-            ingestor._flush(list(planned[start : start + ingestor.batch_size]), stats)
+            batch = planned[start : start + ingestor.batch_size]
+            batch_items = [item for _, item in batch]
+            try:
+                ingestor._flush(batch, stats)
+            except Exception as exc:
+                if not isinstance(exc, EmbeddingSpaceError):
+                    _meter(tenant, batch_items, rollup)
+                raise
+            _meter(tenant, batch_items, rollup)
     except QuotaExceededError:
         result.complete, result.reason = False, "quota"
-        _meter(tenant, items, rollup)
         return
-    except Exception as exc:
-        if not isinstance(exc, EmbeddingSpaceError):
-            _meter(tenant, items, rollup)  # the provider was called; see ingest._meter_spend
-        raise
-    _meter(tenant, items, rollup)
-    result.created = len(stats.ids)
+    finally:
+        result.created = len(stats.ids)
     if result.created < len(items):
         result.complete, result.reason = False, "embedding"
     # A writer in another process may have changed the source between the

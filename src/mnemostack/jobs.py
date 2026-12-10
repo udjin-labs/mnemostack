@@ -61,6 +61,18 @@ def _lock_file(fd: int) -> None:
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
 
+def has_reembed_job(collection: str, path: Path | None = None) -> bool:
+    database = (path if path is not None else default_jobs_path()).resolve()
+    if not database.is_file():
+        return False
+    with closing(sqlite3.connect(f"{database.as_uri()}?mode=ro", uri=True)) as db:
+        if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='jobs'").fetchone():
+            return db.execute(
+                "SELECT 1 FROM jobs WHERE kind='reembed' AND collection=? LIMIT 1", (collection,),
+            ).fetchone() is not None
+    return False
+
+
 def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
 

@@ -464,6 +464,47 @@ class GraphStore:
 
     # ---------- read ----------
 
+    def memory_file_facts(
+        self,
+        point_id: str,
+        *,
+        path: str | None = None,
+        index_root: str | None = None,
+        tenant: str | None = None,
+        limit: int = 100,
+    ) -> list[dict[str, Any]]:
+        """Read incoming and outgoing file tags and links for one memory."""
+        params: dict[str, Any] = {
+            "point_id": point_id, "path": path, "index_root": index_root, "limit": limit,
+        }
+        if tenant is not None:
+            params["tenant"] = tenant
+            file_scope = " AND f.tenant = $tenant"
+            edge_scope = "WHERE n.tenant = $tenant AND r.tenant = $tenant "
+        else:
+            file_scope = " AND f.tenant IS NULL"
+            edge_scope = "WHERE n.tenant IS NULL AND r.tenant IS NULL "
+        query = (
+            "MATCH (f:File) "
+            "WHERE (f.point_id = $point_id OR f.path = $path "
+            "OR (f.name = $path AND f.index_root = $index_root))"
+            f"{file_scope} "
+            "WITH f ORDER BY CASE WHEN f.point_id = $point_id THEN 0 "
+            "WHEN $index_root IS NOT NULL AND f.name = $path "
+            "AND f.index_root = $index_root THEN 1 ELSE 2 END LIMIT 1 "
+            "MATCH (f)-[r:TAGGED|LINKS_TO]-(n) "
+            f"{edge_scope}"
+            "WITH f, r, n, startNode(r) = f AS outgoing "
+            "RETURN CASE WHEN outgoing THEN f.name ELSE n.name END AS subject, "
+            "type(r) AS predicate, "
+            "CASE WHEN outgoing THEN n.name ELSE f.name END AS object, "
+            "CASE WHEN outgoing THEN 'outgoing' ELSE 'incoming' END AS direction, "
+            "r.valid_from AS valid_from, r.valid_until AS valid_until "
+            "LIMIT $limit"
+        )
+        with self.driver.session(database=self.database) as session:
+            return [dict(record) for record in session.run(query, **params)]
+
     def query_triples(
         self,
         subject: str | None = None,

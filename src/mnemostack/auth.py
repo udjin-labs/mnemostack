@@ -18,6 +18,7 @@ MCP surfaces (auth middleware, default-deny) is a separate step.
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import hmac
 import json
@@ -275,7 +276,7 @@ class FileKeyStore:
 
     @contextmanager
     def _locked(self, *, blocking: bool = True) -> Iterator[None]:
-        """Advisory exclusive lock around a load-modify-save (POSIX flock).
+        """Advisory exclusive lock around a load-modify-save.
 
         Serializes concurrent issue()/revoke() so a lost write can't silently
         drop a just-issued key.
@@ -286,26 +287,31 @@ class FileKeyStore:
             raise KeyStoreError(
                 f"cannot create key store directory {self.path.parent}: {e}"
             ) from e
-        try:
-            import fcntl
-        except ImportError:  # non-POSIX
-            if not blocking:
-                raise BlockingIOError("key usage lock unavailable") from None
-            yield
-            return
+        if blocking:
+            try:
+                import fcntl
+            except ImportError:  # non-POSIX
+                yield
+                return
         lock_path = self.path.with_suffix(self.path.suffix + ".lock")
         try:
             fd = os.open(str(lock_path), os.O_WRONLY | os.O_CREAT, 0o600)
         except OSError as e:
             raise KeyStoreError(f"cannot open key store lock {lock_path}: {e}") from e
         try:
-            fcntl.flock(fd, fcntl.LOCK_EX | (0 if blocking else fcntl.LOCK_NB))
+            if blocking:
+                fcntl.flock(fd, fcntl.LOCK_EX)
+            else:
+                from mnemostack.jobs import _lock_file
+
+                try:
+                    _lock_file(fd)
+                except OSError as e:
+                    if e.errno in {errno.EACCES, errno.EAGAIN, errno.EDEADLK}:
+                        raise BlockingIOError("key usage lock busy") from e
+                    raise
             yield
         finally:
-            try:
-                fcntl.flock(fd, fcntl.LOCK_UN)
-            except OSError:
-                pass
             os.close(fd)
 
     # ---- KeyStore ----

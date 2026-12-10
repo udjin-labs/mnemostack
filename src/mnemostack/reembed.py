@@ -6,7 +6,7 @@ import errno
 import math
 from collections import Counter
 from collections.abc import Callable, Iterable, Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from copy import copy
 from dataclasses import dataclass
 from pathlib import Path
@@ -328,14 +328,15 @@ def _copy_points(
         reembedded += len(pending)
 
     for batch in batches(target_store, with_payload=False):
-        current_ids = {
+        source_ids_with_text = {
             str(point.id)
             for point in source_store.client.retrieve(
                 collection_name=source_store.collection, ids=[point.id for point in batch],
-                with_payload=False, with_vectors=False,
+                with_payload=True, with_vectors=False,
             )
+            if text(point) is not None
         }
-        stale = [point.id for point in batch if str(point.id) not in current_ids]
+        stale = [point.id for point in batch if str(point.id) not in source_ids_with_text]
         if stale:
             client.delete(collection_name=target, points_selector=stale, wait=True)
             deleted += len(stale)
@@ -408,10 +409,22 @@ def switch_alias(
     allow_dimension_change: bool = False, allow_incomplete: bool = False,
     jobs_path: Path | None = None,
 ) -> None:
+    from mnemostack.jobs import has_reembed_job
+
     alias, collection = alias.strip(), collection.strip()
     if not alias or not collection:
         raise ValueError("alias and collection must be non-empty")
-    with _target_lock(collection, jobs_path):
+    if collection in aliases(client) or not client.collection_exists(collection):
+        raise ValueError(f"target collection '{collection}' does not exist as a physical collection")
+    metadata = client.get_collection(collection).config.metadata or {}
+    managed = _MIGRATION_KEY in metadata
+    if not managed:
+        try:
+            managed = has_reembed_job(collection, jobs_path)
+        except Exception:
+            # An unreadable jobs database cannot rule out an active re-embed.
+            managed = True
+    with (_target_lock(collection, jobs_path) if managed else nullcontext()):
         current_aliases = aliases(client)
         if collection in current_aliases or not client.collection_exists(collection):
             raise ValueError(f"target collection '{collection}' does not exist as a physical collection")

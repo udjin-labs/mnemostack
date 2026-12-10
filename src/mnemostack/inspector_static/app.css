@@ -290,7 +290,7 @@ dl.meta{display:grid;grid-template-columns:max-content minmax(0,1fr);gap:6px 16p
 dl.meta:empty{display:none}
 dl.meta dt{color:var(--fg-muted)}
 dl.meta dd{margin:0;font-family:var(--font-mono);font-variant-numeric:tabular-nums;color:var(--fg-2);overflow-wrap:anywhere}
-#m-graph{white-space:pre-wrap;font-family:var(--font-mono);font-size:12px}
+#m-graph{font-size:12px}
 .actions{border-top:1px solid var(--border);padding-top:12px;margin-top:2px}
 #m-done{color:var(--st-active-fg);font-size:12px}
 #m-done:empty{display:none}

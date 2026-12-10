@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import replace
 from threading import Event
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, MagicMock, Mock
 
 import pytest
 
@@ -18,8 +18,10 @@ import mnemostack.inspector as inspector  # noqa: E402
 import mnemostack.server as server  # noqa: E402
 from mnemostack import cli, jobs  # noqa: E402
 from mnemostack.auth import FileKeyStore, KeyStoreError  # noqa: E402
+from mnemostack.graph.store import GraphStore  # noqa: E402
 from mnemostack.quotas import FileQuotaStore  # noqa: E402
 from mnemostack.stats import HourlyStats  # noqa: E402
+from mnemostack.vector.patch import PayloadPatch  # noqa: E402
 
 
 @pytest.fixture
@@ -648,3 +650,130 @@ def test_console_answer_unavailable(console):
     make_client, _, admin, _ = console
     response = make_client().post("/api/console/answer", headers=admin, json={"query": "one"})
     assert response.status_code == 501
+
+
+def test_console_memory_graph_lookup(console, monkeypatch):
+    make_client, _, admin, _ = console
+    store = inspector.VectorStore()
+    store.apply_payload_patches(
+        [PayloadPatch(id=1, set_values={"source": "sub/a1.md", "index_root": "/notes"})],
+        tenant="alpha",
+    )
+    facts = [
+        {
+            "subject": "sub/a1.md", "predicate": "TAGGED", "object": "notes", "direction": "outgoing",
+            "valid_from": None, "valid_until": None,
+        },
+        {
+            "subject": "other.md", "predicate": "LINKS_TO", "object": "sub/a1.md",
+            "direction": "incoming", "valid_from": "2026-01-01", "valid_until": "current",
+        },
+    ]
+    graph = SimpleNamespace(
+        memory_file_facts=Mock(side_effect=[facts, [], RuntimeError("graph offline")]),
+        close=Mock(),
+    )
+    factory = Mock(return_value=graph)
+    monkeypatch.setattr(inspector, "make_graph_store", factory)
+    with make_client(
+        graph_uri="bolt://graph", graph_user="reader", graph_password="test-password",
+        graph_database="notes", graph_timeout=2.0,
+    ) as client:
+        path = "/api/console/memory/001"
+        assert client.get(path, headers=admin, params={"tenant": "beta"}).status_code == 404
+        factory.assert_not_called()
+        response = client.get(path, headers=admin)
+        assert response.status_code == 200
+        assert response.json()["graph_lookup_available"] is True
+        assert response.json()["graph_facts"] == facts
+        graph.memory_file_facts.assert_called_once_with(
+            "1", path="sub/a1.md", index_root="/notes", tenant="alpha",
+        )
+        response = client.get(path, headers=admin)
+        assert response.json()["graph_lookup_available"] is True
+        assert response.json()["graph_facts"] == []
+        response = client.get(path, headers=admin)
+        assert response.status_code == 200
+        assert response.json()["text"] == "alpha one"
+        assert response.json()["graph_lookup_available"] is False
+        assert response.json()["graph_facts"] == []
+        assert response.json()["graph_error"] == "graph offline"
+        factory.assert_called_once_with(
+            "bolt://graph", user="reader", password="test-password",
+            database="notes", timeout=2.0,
+        )
+    graph.close.assert_called_once_with()
+
+
+@pytest.mark.parametrize("tenant", ["alpha", None])
+def test_memory_file_facts_queries_markdown_key_with_tenant_scope(tenant):
+    graph = GraphStore.__new__(GraphStore)
+    graph.database = "notes"
+    graph.driver = MagicMock()
+    run = graph.driver.session.return_value.__enter__.return_value.run
+    fact = {"subject": "sub/a.md", "predicate": "LINKS_TO", "object": "b.md"}
+    run.return_value = [fact]
+
+    assert graph.memory_file_facts(
+        "1", path="sub/a.md", index_root="/notes", tenant=tenant,
+    ) == [fact]
+    (query,) = run.call_args.args
+    assert "(f.name = $path AND f.index_root = $index_root)" in query
+    assert (
+        "WHEN f.point_id = $point_id THEN 0 "
+        "WHEN $index_root IS NOT NULL AND f.name = $path "
+        "AND f.index_root = $index_root THEN 1 ELSE 2 END LIMIT 1"
+    ) in query
+    params = {"point_id": "1", "path": "sub/a.md", "index_root": "/notes", "limit": 100}
+    if tenant is None:
+        for alias in ("f", "n", "r"):
+            assert f"{alias}.tenant IS NULL" in query
+    else:
+        for alias in ("f", "n", "r"):
+            assert f"{alias}.tenant = $tenant" in query
+        params["tenant"] = tenant
+    assert run.call_args.kwargs == params
+
+
+def test_console_scoped_recall_skips_file_bm25(console, tmp_path):
+    make_client, _, admin, _ = console
+    corpus = tmp_path / "private.md"
+    corpus.write_text("private lexical phrase", encoding="utf-8")
+    response = make_client(text_search="bm25", bm25_paths=[str(corpus)]).post(
+        "/api/console/recall", headers=admin,
+        json={"query": "private lexical phrase", "tenant": "beta"},
+    )
+    assert response.status_code == 200
+    body = response.json()
+    assert {hit["id"] for hit in body["results"]} == {"3"}
+    bm25, = [arm for arm in body["trace"]["retrievers"] if arm["name"] == "bm25"]
+    assert bm25["ranked"] == []
+
+
+def test_console_feedback_without_embedding_provider(console, monkeypatch, tmp_path):
+    make_client, _, admin, _ = console
+    provider = Mock(side_effect=RuntimeError("embedding credentials unavailable"))
+    monkeypatch.setattr(server, "get_provider", provider)
+    state_path = tmp_path / "feedback.json"
+    response = make_client(state_path=str(state_path)).post(
+        "/api/console/feedback", headers=admin,
+        json={"hit_id": "1", "signal": "clicked", "source": "vector", "tenant": "alpha"},
+    )
+    assert response.status_code == 200
+    assert response.json()["ior_recorded"] is True
+    assert response.json()["q_learning_updates"] == 1
+    assert state_path.exists()
+    provider.assert_not_called()
+
+
+@pytest.mark.parametrize("route", ["recall", "answer"])
+def test_console_rejects_impossible_as_of(console, route):
+    make_client, _, admin, _ = console
+    response = make_client().post(
+        f"/api/console/{route}", headers=admin,
+        json={"query": "one", "as_of": "2026-02-31"},
+    )
+    assert response.status_code == 422
+    error, = response.json()["detail"]
+    assert error["loc"] == ["body", "as_of"]
+    assert "valid ISO-8601 date or datetime" in error["msg"]
