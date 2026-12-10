@@ -246,6 +246,13 @@ mnemostack index ./corpus \
 
 Memgraph is optional. It stores temporal graph facts for graph recall and MCP graph tools.
 
+Each item in `POST /triples` may include a `memory_id` alongside `subject`,
+`predicate`, `object`, and the optional validity bounds. Supply a UUID or an
+unsigned 64-bit point ID (an integer or a digit-only string). The memory must
+exist in the caller's tenant. The endpoint stores the canonical ID on the fact
+and returns HTTP 422 before writing the batch if any reference is malformed,
+unknown, or owned by another tenant.
+
 Use `POST /triples/invalidate` or `mnemostack_graph_invalidate` to retract one
 triple in the caller's tenant. An open fact has no end time or uses the
 `current` marker. Retraction closes only open facts. A fact with an end time

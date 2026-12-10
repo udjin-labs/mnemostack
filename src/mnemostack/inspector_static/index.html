@@ -12,6 +12,7 @@
    <button data-tab="browse" class="active">Browse</button>
    <button data-tab="search" hidden>Search</button>
    <button data-tab="memory" hidden>Memory</button>
+   <button data-tab="map" hidden>Map</button>
   </div>
   <div class="nav-group"><div class="nav-label">Operate</div>
    <button data-tab="overview" hidden>Overview</button>
@@ -78,6 +79,7 @@
   <aside class="insp" id="b-insp" aria-label="Record" hidden>
    <div class="insp-head">
     <span class="mono" id="b-id"></span>
+    <button type="button" id="b-map" class="primary" hidden>Open in map</button>
     <button type="button" id="b-open" hidden>Open record</button>
     <button type="button" id="b-close" class="icon" aria-label="Close (Esc)" title="Close (Esc)"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"/></svg></button>
    </div>
@@ -188,6 +190,7 @@
    <label>valid until <input type="text" id="m-until" class="mono" placeholder="2026-12-31" size="12"></label>
    <button type="button" id="m-setuntil" class="warn">Retract with end date</button>
    <button type="button" id="m-find">Find in search</button>
+   <button type="button" id="m-map" class="primary">Open in map</button>
    <button type="button" id="m-delete" class="danger">Delete permanently</button>
   </div>
  </article>
@@ -222,6 +225,58 @@
  </form>
 </dialog>
 <datalist id="tenant-ids"></datalist>
+
+<section id="tab-map" hidden>
+ <div class="toolbar map-bar">
+  <div class="tb-search">
+   <div class="tb-input mp-focusbox">
+    <span class="focus-chip" id="mp-focus-chip" hidden><span class="sw"></span><span class="fc-name" id="mp-focus-name"></span><button type="button" id="mp-clear" class="icon" aria-label="Clear focus">×</button></span>
+    <label class="sr" for="mp-q">Search for a memory, tag, file or entity to focus</label>
+    <input type="text" id="mp-q" placeholder="Search a memory, #tag, file path or entity…" autocomplete="off" spellcheck="false" aria-controls="mp-sugg">
+    <kbd>/</kbd>
+   </div>
+   <div class="seg" id="mp-depth" role="group" aria-label="Depth"><span class="seg-label">Depth</span><button type="button" data-d="1" aria-pressed="true">1</button><button type="button" data-d="2" aria-pressed="false">2</button></div>
+   <button type="button" id="mp-back" disabled>← Previous focus</button>
+   <button type="button" id="mp-fit">Fit</button>
+   <button type="button" id="mp-filters-toggle" aria-expanded="false" aria-controls="mp-kinds">Filters</button>
+  </div>
+  <ul class="mp-sugg" id="mp-sugg" role="listbox" aria-label="Focus suggestions" hidden></ul>
+  <div class="tb-filters mp-kinds" id="mp-kinds">
+   <div class="field"><label class="field-label" for="mp-tenant">Tenant</label><input type="text" id="mp-tenant" list="tenant-ids" placeholder="default scope" class="narrow"></div>
+   <div class="fgroup"><span class="field-label">Nodes</span><div class="fchips" id="mp-kinds-nodes"></div></div>
+   <div class="fgroup"><span class="field-label">Links</span><div class="fchips" id="mp-kinds-edges"></div></div>
+  </div>
+  <div class="err tb-err" id="mp-err"></div>
+ </div>
+ <div class="mp-notice" id="mp-notice" hidden></div>
+ <div class="mp-split">
+  <div class="mp-stage" id="mp-stage" role="application" tabindex="0" aria-label="Memory map. Arrow keys move along links, Enter selects, F focuses here.">
+   <svg class="mp-svg" aria-hidden="true"><defs><marker id="mp-arrow" orient="auto" markerWidth="6" markerHeight="6" refX="5" refY="3"><path d="M0 0 L6 3 L0 6 Z" class="arrow"/></marker></defs><g id="mp-view"><g id="mp-edges"></g><g id="mp-nodes"></g></g></svg>
+   <div class="mp-stat mono" id="mp-stat"></div>
+   <div class="mp-empty" id="mp-empty"><b>Pick a focus</b><p class="muted">Search a memory, a #tag, a file path or an entity above, or use Open in map from a record.</p></div>
+   <div class="mp-legend" aria-hidden="true">
+    <b>Legend</b>
+    <span><i class="sw k-memory"></i>memory <i class="sw k-memory retr"></i>retracted</span>
+    <span><i class="sw k-file"></i>file <i class="sw k-tag"></i>tag <i class="sw k-group"></i>group <i class="sw k-entity"></i>entity</span>
+    <span><i class="swl e-next"></i>session timeline</span>
+    <span><i class="swl e-similar"></i>similar: inferred, off by default</span>
+   </div>
+   <div class="mp-zoom"><button type="button" id="mp-zin" aria-label="Zoom in">+</button><button type="button" id="mp-zout" aria-label="Zoom out">−</button></div>
+   <div class="mp-keys" aria-hidden="true"><span><kbd>←</kbd><kbd>→</kbd> move along links</span><span><kbd>↵</kbd> select</span><span><kbd>F</kbd> focus here</span><span><kbd>+</kbd><kbd>−</kbd> zoom</span><span><kbd>/</kbd> search</span><span><kbd>esc</kbd> close panel</span></div>
+   <div class="sr" id="mp-live" aria-live="polite"></div>
+  </div>
+  <aside class="mp-panel" id="mp-panel" aria-label="Selected node" hidden>
+   <div class="insp-head"><span id="mp-p-badges" class="badges"></span><span class="mono muted small" id="mp-p-id"></span><button type="button" id="mp-p-close" class="icon" aria-label="Close panel">×</button></div>
+   <div class="insp-body">
+    <p class="memtext" id="mp-p-text"></p>
+    <dl class="meta" id="mp-p-meta"></dl>
+    <section id="mp-p-pathbox" aria-label="How it is reached"><div class="lbl">How it's reached</div><div class="mp-path" id="mp-p-path"></div></section>
+    <section aria-label="Connections"><div class="lbl">Connections <span class="mono muted" id="mp-p-ncount"></span></div><div class="mp-conn" id="mp-p-conn"></div></section>
+   </div>
+   <div class="mp-p-foot"><button type="button" id="mp-p-focus" class="primary">Focus here</button><button type="button" id="mp-p-open">Open record</button><span class="muted small">Click selects. Double-click a node, or press <kbd>F</kbd>, to make it the focus.</span></div>
+  </aside>
+ </div>
+</section>
 
 <section id="tab-keys" hidden>
  <form class="panel" id="nt-form">
@@ -356,4 +411,5 @@
 </section>
 </main>
 </div>
-<script src="/static/app.js"></script></body></html>
+<script src="/static/app.js"></script>
+<script src="/static/map.js"></script></body></html>

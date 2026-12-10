@@ -1120,6 +1120,37 @@ def test_mcp_graph_tools_scoped_under_tenant(tmp_path, monkeypatch):
     assert rec["w_tenant"] == "acme"  # write stamped with the key's tenant
 
 
+def test_mcp_graph_add_triple_validates_memory_id_in_callers_tenant(tmp_path, monkeypatch):
+    from test_inspector import _seeded_store
+
+    import mnemostack.graph.factory as factory
+    import mnemostack.mcp.server as srv
+
+    graph = MagicMock()
+    monkeypatch.setattr(factory, "make_graph_store", MagicMock(return_value=graph))
+    mcp = _auth_mcp(tmp_path, monkeypatch, scopes="write", memgraph="bolt://graph")
+    store = _seeded_store()
+    monkeypatch.setattr(srv, "VectorStore", lambda **_: store)
+
+    def call(memory_id):
+        result = asyncio.run(mcp.call_tool("mnemostack_graph_add_triple", {
+            "subject": "Alice", "predicate": "OWNS", "obj": "Atlas", "memory_id": memory_id,
+        }))
+        return result.structured_content
+
+    for memory_id in (3, 999, "invalid"):
+        result = call(memory_id)
+        assert result["ok"] is False
+        assert result["error_kind"] == "invalid_argument"
+        assert result["status_code"] == 422
+        if memory_id != "invalid":
+            assert result["error"] == "memory_id not found"
+    graph.add_triple.assert_not_called()
+    assert call("001")["ok"] is True
+    assert graph.add_triple.call_args.kwargs["properties"] == {"memory_id": "1"}
+    assert graph.add_triple.call_args.kwargs["tenant"] == "alpha"
+
+
 @pytest.mark.parametrize("secret_policy", ["off", "block"])
 def test_mcp_graph_add_triple_keep_and_restore(tmp_path, monkeypatch, secret_policy):
     graph = MagicMock()

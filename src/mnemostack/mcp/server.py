@@ -50,6 +50,7 @@ from ..ingest import (
     coerce_point_ids,
     ensure_remote_schema_keys,
     expand_remote_items,
+    fact_memory_properties,
     ingest_remote_items,
     validate_remote_invalidate,
     validate_remote_item,
@@ -1437,11 +1438,13 @@ def build_server(
             restore: Annotated[
                 bool, Field(description="Allow changing a closed graph fact in keep mode.")
             ] = False,
+            memory_id: str | StrictInt | None = None,
         ) -> dict:
             """Add a temporal fact (subject, predicate, object) to the graph.
 
             Nodes are created on demand. valid_from/valid_until are optional
-            ISO date strings for point-in-time validity.
+            ISO date strings for point-in-time validity. The optional memory_id
+            references an existing memory in the caller's tenant.
             """
             try:
                 # Structured write — stamp the caller's tenant so the triple lands
@@ -1464,6 +1467,17 @@ def build_server(
                     ingest_policy.check((subject, predicate, obj, valid_from, valid_until))
                 except IngestPolicyError as e:
                     return {"ok": False, "error": _error_text(e, transport), "error_kind": "ingest_policy"}
+                properties = {}
+                if memory_id is not None:
+                    try:
+                        properties = fact_memory_properties(
+                            _get_vector_payload_only(), memory_id, tenant=tenant,
+                        )
+                    except ValueError as e:
+                        return {
+                            "ok": False, "error": str(e), "error_kind": "invalid_argument",
+                            "status_code": 422,
+                        }
                 from ..graph.factory import make_graph_store
 
                 gs = make_graph_store(
@@ -1482,6 +1496,7 @@ def build_server(
                         valid_until=valid_until,
                         tenant=tenant,
                         keep_closed=on_retracted == "keep" and not restore,
+                        **({"properties": properties} if properties else {}),
                     )
                 finally:
                     gs.close()

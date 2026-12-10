@@ -734,7 +734,7 @@ Endpoints:
 | `GET`  | `/memories` | List what the tenant holds from one `source` (ids + integrity metadata, no text) — `read` |
 | `DELETE` | `/memories` | Irreversible erasure by id list or `source` — `write` |
 | `POST` | `/invalidate` | Non-destructive retraction by id list or `source` — `write` |
-| `POST` | `/triples` | Write knowledge-graph facts — `write` |
+| `POST` | `/triples` | Write knowledge-graph facts with an optional tenant-scoped `memory_id` per fact — `write` |
 | `POST` | `/triples/invalidate` | Retract one graph triple with `write` scope |
 | `GET`  | `/metrics` | Prometheus scrape endpoint (counters + summary histograms) |
 | `GET`  | `/docs`    | Interactive OpenAPI UI |

@@ -7,6 +7,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ## [Unreleased]
 
 ### Added
+- The admin console memory map shows tenant-scoped metadata groups, session
+  timelines, and entity facts. Set `MNEMOSTACK_MAP_GROUP_FIELDS` to configure
+  grouping fields (defaults to `session_id,project,host,tags`).
+- HTTP and MCP graph writes accept an optional tenant-scoped `memory_id` on
+  each fact. The console map uses those references to show entity mentions.
 - CLI and admin inspector support for estimating, resuming, and comparing collection
   re-embeddings, with audited Qdrant alias changes for cutover and rollback.
 - Admin inspector APIs for tenant provisioning and persistent collection maintenance jobs,

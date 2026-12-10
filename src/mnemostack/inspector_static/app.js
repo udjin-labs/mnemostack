@@ -21,9 +21,10 @@ $$("nav.tabs button").forEach(b=>b.addEventListener("click",()=>{
 }));
 function showTab(name){
   $$("nav.tabs button").forEach(x=>x.classList.toggle("active",x.dataset.tab===name));
-  for(const t of ["overview","browse","search","memory","keys","quotas","jobs","audit"])$("#tab-"+t).hidden=(t!==name);
+  for(const t of ["overview","browse","search","memory","map","keys","quotas","jobs","audit"])$("#tab-"+t).hidden=(t!==name);
   if(name==="overview")loadConsoleOverview();
   if(name==="jobs"){loadJobs();loadAliases();}
+  if(name==="map"&&typeof fit==="function"&&MAP.data)requestAnimationFrame(fit);
 }
 
 // ---- browse ----
@@ -81,6 +82,7 @@ function openInspector(tr){
     add("state",r.invalidated?"retracted":"active");add("source",r.source??p.source);add("tenant",p.tenant_id);
     add("indexed at",p.indexed_at);add("timestamp",p.timestamp);add("session",p.session_id);add("project",p.project);}
   $("#b-open").hidden=$('nav.tabs button[data-tab="memory"]').hidden;
+  if($("#b-map"))$("#b-map").hidden=$("#b-open").hidden;
   $("#b-insp").hidden=false;
   loadDrawerGraph(r);
 }
@@ -128,6 +130,8 @@ $("#rows").addEventListener("click",e=>{const tr=e.target.closest("tr");if(!tr||
 if($("#b-close"))$("#b-close").addEventListener("click",()=>{const id=INSP_ID;closeInspector();
   const tr=id!=null&&$$("#rows tr").find(x=>x.dataset.id===String(id));if(tr)tr.focus({preventScroll:true});});
 if($("#b-open"))$("#b-open").addEventListener("click",()=>{if(INSP_ID!=null)openMemory(INSP_ID,tenant());});
+if($("#b-map"))$("#b-map").addEventListener("click",()=>{if(INSP_ID!=null)openMap("memory",INSP_ID,tenant());});
+$("#m-map").addEventListener("click",()=>{if(CUR_MEM)openMap("memory",CUR_MEM.id,CUR_TENANT||"");});
 $("#tenant").addEventListener("change",()=>{loadOverview();loadRecords();});
 $("#tenant-manual").addEventListener("change",()=>{loadOverview();loadRecords();});
 $("#go").addEventListener("click",loadRecords);
@@ -747,10 +751,11 @@ document.addEventListener("keydown",e=>{
   }
   if(typing)return;
   if(e.key==="/"){
-    const f={browse:"#q",search:"#s-q",memory:"#m-id"}[activeTab()];
+    const f={browse:"#q",search:"#s-q",memory:"#m-id",map:"#mp-q"}[activeTab()];
     if(f&&!$(f).closest("[hidden]")){e.preventDefault();$(f).focus();$(f).select();}
     return;
   }
+  if(activeTab()==="map")return;   // the map stage has its own keys
   if(e.key==="j"){e.preventDefault();moveSel(1);return;}
   if(e.key==="k"){e.preventDefault();moveSel(-1);return;}
   if(e.key==="Enter"){
@@ -775,6 +780,7 @@ async function probeManage(){
   $('nav.tabs button[data-tab="overview"]').hidden=false;
   $('nav.tabs button[data-tab="search"]').hidden=false;
   $('nav.tabs button[data-tab="memory"]').hidden=false;
+  $('nav.tabs button[data-tab="map"]').hidden=false;
   $('nav.tabs button[data-tab="jobs"]').hidden=false;
   showTab("overview");
   // Quotas independently: a broken/unreadable quota store (503) must not hide the
