@@ -265,6 +265,10 @@ class _MapGroup:
     def label(self) -> str:
         return f"{self.field}:{self.value}"
 
+    @property
+    def tag_name(self) -> str | None:
+        return self.value if self.field == "tags" and isinstance(self.value, str) else None
+
     def matches(self, payload: dict[str, Any]) -> bool:
         for value in _map_group_values(payload, self.field):
             if isinstance(self.value, float):
@@ -665,18 +669,20 @@ def build_inspector_app(config: ServerConfig | None = None) -> FastAPI:
     def console_map(
         focus_kind: Literal["memory", "file", "tag", "group", "entity"],
         focus: str,
+        focus_root: str | None = None,
         tenant: Annotated[str | None, Query(min_length=1)] = None,
         depth: Annotated[int, Query(ge=1, le=2)] = 1,
         limit: Annotated[int, Query(ge=1, le=500)] = 200,
         group_limit: Annotated[int, Query(ge=1, le=200)] = 50,
         similar: bool = False,
         similar_k: Annotated[int, Query(ge=1, le=20)] = 5,
+        include_retracted: bool = False,
         _p=_admin,
     ) -> dict[str, Any]:
         scope = cast(str, _console_tenant(tenant, mutation=True))
         uri = cfg.graph_uri
         graph_error: str | None = None
-        if not uri and focus_kind in ("file", "tag", "entity"):
+        if not uri and (focus_kind in ("file", "entity") or (focus_kind == "tag" and "tags" not in group_fields)):
             return {"nodes": [], "edges": [], "truncated": False, "graph_available": False}
 
         display_keys = (
@@ -710,6 +716,9 @@ def build_inspector_app(config: ServerConfig | None = None) -> FastAPI:
                 node, tenant=scope, limit=limit + 1,
             )) or []
 
+        def graph_tag(name: str) -> MapGraphNode | None:
+            return graph_read(lambda graph: graph.map_focus("tag", name, tenant=scope))
+
         collection_exists = store.collection_exists()
         remaining_reads = _MAP_READ_BUDGET
         budget_exhausted = False
@@ -726,8 +735,12 @@ def build_inspector_app(config: ServerConfig | None = None) -> FastAPI:
             max_points = remaining_reads if cap is None else min(cap, remaining_reads)
             return store.scroll(
                 batch_size=batch_size, filters=filters, tenant=scope,
+                hide_invalidated=not include_retracted,
                 payload_keys=payload_keys, max_points=max_points, on_read=record_reads,
             )
+
+        def count_memories(filters: dict[str, Any]) -> int:
+            return store.count_filtered(filters, tenant=scope, hide_invalidated=not include_retracted)
 
         def file_memories(file: MapGraphNode) -> Iterator[Hit]:
             nonlocal budget_exhausted, truncated
@@ -775,7 +788,7 @@ def build_inspector_app(config: ServerConfig | None = None) -> FastAPI:
                         for hit in candidates:
                             if matches.get(str(hit.id)) == file.key:
                                 yield hit
-                if remaining_reads == 0 and store.count_filtered(filters, tenant=scope) > read_allowance:
+                if remaining_reads == 0 and count_memories(filters) > read_allowance:
                     budget_exhausted = truncated = True
 
         def similar_memories(hit: Hit) -> Iterator[Hit]:
@@ -784,11 +797,12 @@ def build_inspector_app(config: ServerConfig | None = None) -> FastAPI:
                 return
             hits = store.search(
                 vector, limit=similar_k + 1, min_score=-math.inf,
-                tenant=scope, hide_invalidated=True,
+                tenant=scope, hide_invalidated=not include_retracted,
             )
             yield from islice((
                 other for other in hits if str(other.id) != str(hit.id)
-                and other.payload.get(TENANT_ID_KEY) == scope and is_current(other.payload)
+                and other.payload.get(TENANT_ID_KEY) == scope
+                and (include_retracted or is_current(other.payload))
             ), similar_k)
 
         def get_memory(point_id: str | int) -> Hit | None:
@@ -805,12 +819,14 @@ def build_inspector_app(config: ServerConfig | None = None) -> FastAPI:
             timestamp = parse_payload_instant(hit.payload.get(cfg.timestamp_key), numeric_unit=timestamp_unit)
             return timestamp or indexed, indexed, str(hit.id)
 
+        def exists(group: _MapGroup) -> bool:
+            # a group of retracted memories still exists: it shows with an active count of 0
+            return collection_exists and store.count_filtered(group.filters, tenant=scope) > 0
+
         def group_count(group: _MapGroup) -> int:
             cache_key = group.key
             if cache_key not in counts:
-                counts[cache_key] = (
-                    store.count_filtered(group.filters, tenant=scope) if collection_exists else 0
-                )
+                counts[cache_key] = count_memories(group.filters) if collection_exists else 0
             return counts[cache_key]
 
         def group_memories(
@@ -838,7 +854,7 @@ def build_inspector_app(config: ServerConfig | None = None) -> FastAPI:
             if isinstance(item, Hit):
                 node_id = f"m:{item.id}"
             elif isinstance(item, _MapGroup):
-                node_id = f"g:{item.key}"
+                node_id = f"g:{item.key}" if item.tag_name is None else f"t:{item.tag_name}"
             elif isinstance(item, _MapEntity):
                 node_id = f"e:{item.name}"
             elif item.kind == "file":
@@ -859,6 +875,8 @@ def build_inspector_app(config: ServerConfig | None = None) -> FastAPI:
                     "source": item.payload.get("source"),
                     "state": "active" if is_current(item.payload) else "retracted",
                 }
+                if not is_current(item.payload):
+                    node["retracted_at"] = item.payload.get("invalidated_at")
                 node.update({
                     key: item.payload[key] for key in ("session_id", "project")
                     if key in item.payload
@@ -866,10 +884,13 @@ def build_inspector_app(config: ServerConfig | None = None) -> FastAPI:
                 if cfg.timestamp_key in item.payload:
                     node["timestamp"] = item.payload[cfg.timestamp_key]
             elif isinstance(item, _MapGroup):
-                node = {
-                    "kind": "group", "label": item.label, "field": item.field,
-                    "value": item.value, "count": group_count(item),
-                }
+                if item.tag_name is None:
+                    node = {
+                        "kind": "group", "label": item.label, "field": item.field,
+                        "value": item.value, "count": group_count(item),
+                    }
+                else:
+                    node = {"kind": "tag", "label": item.tag_name, "count": group_count(item)}
             elif isinstance(item, _MapEntity):
                 node = {"kind": "entity", "label": item.name, "name": item.name}
             else:
@@ -878,6 +899,8 @@ def build_inspector_app(config: ServerConfig | None = None) -> FastAPI:
                     node.update(name=item.name, path=item.path)
                     if item.index_root is not None:
                         node["index_root"] = item.index_root
+                elif item.name is not None and "tags" in group_fields and hops < depth:
+                    node.update(label=item.name, count=group_count(_MapGroup("tags", item.name)))
             nodes[node_id] = {"id": node_id, **node}
             if hops == 0:
                 nodes[node_id]["focus"] = True
@@ -914,6 +937,40 @@ def build_inspector_app(config: ServerConfig | None = None) -> FastAPI:
                 entity=entity, memory_id=memory_id, tenant=scope, limit=limit + 1,
             )) or []
 
+        def expand_graph(node_id: str, node: MapGraphNode, hops: int) -> None:
+            for neighbor, kind, outgoing in graph_neighbors(node):
+                connect(node_id, neighbor, hops, kind, outgoing=outgoing)
+                if not has_room():
+                    break
+
+        def expand_group(node_id: str, group: _MapGroup, hops: int) -> None:
+            nonlocal budget_exhausted, truncated
+            count = nodes[node_id]["count"]
+            if count == 0:
+                return
+            if not has_room():
+                nodes[node_id]["shown"] = 0
+                return
+            keys = expansion_keys if hops + 1 < depth else (*display_keys, "indexed_at")
+            cap = min(_MAP_SCAN_LIMIT, remaining_reads)
+            if count > remaining_reads and cap == remaining_reads:
+                budget_exhausted = True
+            hits = list(group_memories(group, keys, cap=cap))
+            if count > cap:
+                nodes[node_id]["sampled"] = True
+            elif group.field == "session_id" and isinstance(group.value, str) and len(hits) == count:
+                session_orders[group.value] = [f"m:{hit.id}" for hit in sorted(hits, key=memory_order)]
+            kind = "in_group" if group.tag_name is None else "tag"
+            shown = 0
+            for hit in nlargest(group_limit, hits, key=memory_order):
+                if connect(node_id, hit, hops, kind, outgoing=False):
+                    shown += 1
+                if len(nodes) >= limit:
+                    break
+            if shown < count:
+                nodes[node_id]["shown"] = shown
+                truncated = True
+
         def expand_facts(facts: list[Triple], hops: int, *, from_memory: bool = False) -> None:
             nonlocal truncated
             if len(facts) > limit:
@@ -935,7 +992,7 @@ def build_inspector_app(config: ServerConfig | None = None) -> FastAPI:
                 memory_node = f"m:{point_id}"
                 if memory_node not in nodes and not from_memory and has_room():
                     hit = get_memory(point_id)
-                    if hit is not None:
+                    if hit is not None and (include_retracted or is_current(hit.payload)):
                         add_node(hit, hops + 1)
                 if memory_node in nodes:
                     for endpoint in (source, target):
@@ -949,18 +1006,43 @@ def build_inspector_app(config: ServerConfig | None = None) -> FastAPI:
             if not validate_remote_ids([focus]):
                 focused = get_memory(coerce_point_ids([focus])[0])
         elif focus_kind == "group":
-            for group in _map_group_focus(focus, group_fields):
+            candidates = list(_map_group_focus(focus, group_fields))
+            for group in candidates:
+                if group.tag_name is not None:
+                    focused = graph_tag(group.tag_name)
+                    if focused is not None:
+                        break
                 if group_count(group):
                     focused = group
                     break
+            else:
+                # no candidate with active memories: one with only retracted memories still exists
+                focused = next((group for group in candidates if exists(group)), None)
         elif focus_kind == "entity":
             entity_facts = query_facts(entity=focus)
             if entity_facts:
                 focused = _MapEntity(focus)
+        elif focus_kind == "tag":
+            focused = graph_tag(focus)
+            if focused is None and "tags" in group_fields:
+                group = _MapGroup("tags", focus)
+                if exists(group):
+                    focused = group
         else:
-            focused = graph_read(lambda graph: graph.map_focus(focus_kind, focus, tenant=scope))
+            focused = graph_read(
+                lambda graph: graph.map_focus("file", focus, tenant=scope, index_root=focus_root)
+            )
         if focused is not None:
-            add_node(focused, 0)
+            focus_id = add_node(focused, 0)
+            tag_group = (
+                _MapGroup("tags", focused.name)
+                if isinstance(focused, MapGraphNode) and focused.kind == "tag" and focused.name
+                and "tags" in group_fields else None
+            )
+            if focus_id and nodes[focus_id].get("count") == 0 and (
+                isinstance(focused, _MapGroup) or (tag_group is not None and exists(tag_group))
+            ):
+                nodes[focus_id]["only_retracted"] = True   # it exists (see exists()), but no active member
         elif graph_error is None:
             raise HTTPException(status_code=404, detail=f"{focus_kind} not found")
 
@@ -982,41 +1064,23 @@ def build_inspector_app(config: ServerConfig | None = None) -> FastAPI:
                         for member in islice(_map_group_values(item.payload, field), 10)
                     )
                     for group in groups:
-                        connect(node_id, group, hops, "in_group")
+                        connect(node_id, group, hops, "in_group" if group.tag_name is None else "tag")
                         if not has_room():
                             break
                 if has_room():
                     expand_facts(query_facts(memory_id=str(item.id)), hops, from_memory=True)
             elif isinstance(item, _MapGroup):
-                count = nodes[node_id]["count"]
-                if count == 0:
-                    continue
-                keys = expansion_keys if hops + 1 < depth else (*display_keys, "indexed_at")
-                cap = min(_MAP_SCAN_LIMIT, remaining_reads)
-                if count > remaining_reads and cap == remaining_reads:
-                    budget_exhausted = True
-                hits = list(group_memories(item, keys, cap=cap))
-                if count > cap:
-                    nodes[node_id]["sampled"] = True
-                elif item.field == "session_id" and isinstance(item.value, str) and len(hits) == count:
-                    session_orders[item.value] = [f"m:{hit.id}" for hit in sorted(hits, key=memory_order)]
-                shown = 0
-                for hit in nlargest(group_limit, hits, key=memory_order):
-                    if connect(node_id, hit, hops, "in_group", outgoing=False):
-                        shown += 1
-                    if len(nodes) >= limit:
-                        break
-                if shown < count:
-                    nodes[node_id]["shown"] = shown
-                    truncated = True
+                # tagged memories first: graph files of a large tag must not fill the cap before them
+                expand_group(node_id, item, hops)
+                if hops > 0 and item.tag_name is not None and (tag := graph_tag(item.tag_name)) is not None:
+                    expand_graph(node_id, tag, hops)
             elif isinstance(item, _MapEntity):
                 facts = entity_facts if hops == 0 else query_facts(entity=item.name)
                 expand_facts(facts, hops)
             else:
-                for neighbor, kind, outgoing in graph_neighbors(item):
-                    connect(node_id, neighbor, hops, kind, outgoing=outgoing)
-                    if not has_room():
-                        break
+                if item.kind == "tag" and item.name is not None and "tags" in group_fields:
+                    expand_group(node_id, _MapGroup("tags", item.name), hops)
+                expand_graph(node_id, item, hops)
                 if item.kind == "file" and has_room():
                     for hit in file_memories(item):
                         connect(node_id, hit, hops, "from_file", outgoing=False)

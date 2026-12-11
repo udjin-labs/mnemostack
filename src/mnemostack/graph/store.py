@@ -557,12 +557,18 @@ class GraphStore:
 
     def map_focus(
         self, kind: Literal["file", "tag"], focus: str, *, tenant: str,
+        index_root: str | None = None,
     ) -> MapGraphNode | None:
         """Find a named graph focus in the requested tenant, preferring exact paths."""
+        params: dict[str, Any] = {"tenant": tenant, "focus": focus}
         if kind == "file":
+            root_filter = ""
+            if index_root is not None:
+                root_filter = "AND f.index_root = $index_root "
+                params["index_root"] = index_root
             query = (
                 "MATCH (f:File) WHERE f.tenant = $tenant AND (f.path = $focus OR f.name = $focus) "
-                f"RETURN {_MAP_FILE} ORDER BY CASE WHEN f.path = $focus THEN 0 ELSE 1 END, key "
+                f"{root_filter}RETURN {_MAP_FILE} ORDER BY CASE WHEN f.path = $focus THEN 0 ELSE 1 END, key "
                 "LIMIT 1"
             )
         else:
@@ -571,7 +577,7 @@ class GraphStore:
                 "RETURN id(t) AS key, t.name AS name ORDER BY key LIMIT 1"
             )
         with self.driver.session(database=self.database) as session:
-            record = session.run(query, tenant=tenant, focus=focus).single()
+            record = session.run(query, **params).single()
             return MapGraphNode(kind=kind, **dict(record)) if record is not None else None
 
     def map_neighbors(

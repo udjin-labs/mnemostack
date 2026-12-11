@@ -217,7 +217,9 @@ def test_records_returns_clean_error_on_bad_filter(client):
 
 
 def test_inspector_html_has_manual_tenant_and_larger_limit(client):
-    assert 'id="tenant-manual"' in client.get("/").text
+    # one shared tenant picker; a tenant missing from the capped list is typed via "Other…"
+    page = client.get("/").text
+    assert 'id="g-tenant"' in page and 'id="g-tenant-other"' in page
     assert "/api/tenants?limit=1000" in client.get("/static/app.js").text
 
 

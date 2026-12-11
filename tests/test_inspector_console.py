@@ -753,13 +753,18 @@ def console_map_graph(console, monkeypatch):
     b = MapGraphNode(11, "file", "a2.md", "a2.md")
     tag = MapGraphNode(12, "tag", "notes")
     foreign = MapGraphNode(13, "file", "beta-private.md", "a1.md", "/notes")
-    files = {"alpha": [a, b], "beta": [foreign]}
+    index = MapGraphNode(14, "file", "index.md", index_root="/root-b")
+    files = {"alpha": [a, b, index], "beta": [foreign]}
     links = {10: [(b, "file_link", False), (tag, "tag", True)],
              11: [(a, "file_link", True)], 12: [(a, "tag", False)]}
 
-    def focus(kind, value, *, tenant):
+    def focus(kind, value, *, tenant, index_root=None):
         candidates = files[tenant] if kind == "file" else ([tag] if tenant == "alpha" else [])
-        return next((node for node in candidates if value in (node.name, node.path)), None)
+        return next((
+            node for node in candidates
+            if value in (node.name, node.path)
+            and (kind != "file" or index_root is None or node.index_root == index_root)
+        ), None)
 
     def memory_file(point_id, *, path, index_root, tenant):
         return next((
@@ -844,10 +849,15 @@ def test_console_map_file_and_tag_focus(console, console_map_graph):
         "focus_kind": "tag", "focus": "notes", "depth": 2,
     }).json()
     assert {node["id"] for node in body["nodes"]} == {"f:10", "f:11", "t:notes", "m:1", "m:4"}
+    assert body["nodes"][0] == {
+        "id": "t:notes", "kind": "tag", "label": "notes", "count": 0, "focus": True,
+    }
     assert body["edges"][0] == {
         "source": "f:10", "target": "t:notes", "kind": "tag", "directed": True,
     }
-    retracted = client.get(route, headers=admin, params={"focus_kind": "file", "focus": "a2.md"})
+    retracted = client.get(route, headers=admin, params={
+        "focus_kind": "file", "focus": "a2.md", "include_retracted": True,
+    })
     assert next(node for node in retracted.json()["nodes"] if node["id"] == "m:2")[
         "state"
     ] == "retracted"
@@ -856,6 +866,58 @@ def test_console_map_file_and_tag_focus(console, console_map_graph):
     assert client.get(route, headers=admin, params={
         "focus_kind": "tag", "focus": "notes", "tenant": "beta",
     }).status_code == 404
+
+
+def test_console_map_file_focus_root(console, console_map_graph):
+    make_client, _, admin, _ = console
+    client = make_client(graph_uri="bolt://graph")
+    response = client.get("/api/console/map", headers=admin, params={
+        "focus_kind": "file", "focus": "index.md", "focus_root": "/root-b",
+    })
+    assert response.status_code == 200
+    console_map_graph.map_focus.assert_called_once_with(
+        "file", "index.md", tenant="alpha", index_root="/root-b",
+    )
+
+
+def test_console_map_unifies_memory_and_graph_tags(console, console_map_graph):
+    make_client, _, admin, _ = console
+    inspector.VectorStore().apply_payload_patches(
+        [PayloadPatch(id=5, set_values={"tags": ["notes"]})], tenant="alpha",
+    )
+    route = "/api/console/map"
+    graph = make_client(graph_uri="bolt://graph")
+    for kind, focus in (("file", "a1.md"), ("memory", "5")):
+        response = graph.get(route, headers=admin, params={
+            "focus_kind": kind, "focus": focus, "depth": 2,
+        })
+        assert response.status_code == 200
+        body = response.json()
+        assert [node for node in body["nodes"] if node["kind"] in ("tag", "group")] == [
+            {"id": "t:notes", "kind": "tag", "label": "notes", "count": 1},
+        ]
+        assert {
+            (edge["source"], edge["target"], edge["directed"])
+            for edge in body["edges"] if edge["kind"] == "tag"
+        } == {("f:10", "t:notes", True), ("m:5", "t:notes", True)}
+
+    local = make_client()
+    direct = local.get(route, headers=admin, params={"focus_kind": "tag", "focus": "notes"})
+    assert direct.status_code == 200
+    body = direct.json()
+    assert body["graph_available"] is False
+    assert body["nodes"][0] == {
+        "id": "t:notes", "kind": "tag", "label": "notes", "count": 1, "focus": True,
+    }
+    assert [node["id"] for node in body["nodes"]] == ["t:notes", "m:5"]
+    assert body["edges"] == [
+        {"source": "m:5", "target": "t:notes", "kind": "tag", "directed": True},
+    ]
+    legacy = local.get(route, headers=admin, params={
+        "focus_kind": "group", "focus": 'g:tags:str:"notes"',
+    })
+    assert legacy.status_code == 200
+    assert legacy.json() == body
 
 
 def test_console_map_without_graph_or_on_graph_error(console, console_map_graph):
@@ -870,12 +932,15 @@ def test_console_map_without_graph_or_on_graph_error(console, console_map_graph)
     assert body["edges"] == []
     assert body["graph_available"] is False
     assert "graph_error" not in body
-    for kind in ("file", "tag", "entity"):
+    for kind in ("file", "entity"):
         response = client.get(route, headers=admin, params={**params, "focus_kind": kind})
         assert response.status_code == 200
         assert response.json() == {
             "graph_available": False, "nodes": [], "edges": [], "truncated": False,
         }
+    missing_tag = client.get(route, headers=admin, params={**params, "focus_kind": "tag"})
+    assert missing_tag.status_code == 404
+    assert missing_tag.json() == {"detail": "tag not found"}
     params["similar"] = True
     similar = client.get(route, headers=admin, params=params).json()
     assert {node["id"] for node in similar["nodes"]} == {"m:1", "m:4", "m:5"}
@@ -884,6 +949,86 @@ def test_console_map_without_graph_or_on_graph_error(console, console_map_graph)
     response = make_client(graph_uri="bolt://graph").get(route, headers=admin, params=params)
     assert response.status_code == 200
     assert response.json() == {**similar, "graph_error": "graph offline"}
+
+
+def test_console_map_tag_without_graph_or_tag_group(console, monkeypatch):
+    make_client, _, admin, _ = console
+    monkeypatch.setenv("MNEMOSTACK_MAP_GROUP_FIELDS", "project")
+    response = make_client().get("/api/console/map", headers=admin, params={
+        "focus_kind": "tag", "focus": "notes",
+    })
+    assert response.status_code == 200
+    assert response.json()["nodes"] == []
+    assert response.json()["graph_available"] is False
+
+
+def test_console_map_tag_adds_memories_before_files(console, console_map_graph):
+    make_client, _, admin, _ = console
+    inspector.VectorStore().apply_payload_patches(
+        [PayloadPatch(id=1, set_values={"tags": ["notes"]})], tenant="alpha",
+    )
+    response = make_client(graph_uri="bolt://graph").get("/api/console/map", headers=admin, params={
+        "focus_kind": "tag", "focus": "notes", "limit": 2,
+    })
+    assert response.status_code == 200
+    assert [node["id"] for node in response.json()["nodes"]] == ["t:notes", "m:1"]
+
+
+def test_console_map_include_retracted(console, console_map_graph):
+    make_client, _, admin, _ = console
+    store = inspector.VectorStore()
+    for point_id, timestamp in ((1, "2026-01-01"), (2, "2026-02-01"), (4, "2026-03-01")):
+        store.apply_payload_patches(
+            [PayloadPatch(id=point_id, set_values={"session_id": "notes", "timestamp": timestamp})],
+            tenant="alpha",
+        )
+    console_map_graph.query_triples.return_value = [
+        Triple("Alice", "OWNS", "Atlas", properties={"memory_id": "2"}),
+    ]
+    client = make_client(graph_uri="bolt://graph")
+
+    def get(kind, focus, **params):
+        response = client.get("/api/console/map", headers=admin, params={
+            "focus_kind": kind, "focus": focus, **params,
+        })
+        assert response.status_code == 200
+        return response.json()
+
+    active = get("group", "session_id:notes", group_limit=2)
+    assert active["nodes"][0]["count"] == 2
+    assert [node["id"] for node in active["nodes"][1:]] == ["m:4", "m:1"]
+    assert active["truncated"] is False
+    assert [(edge["source"], edge["target"]) for edge in active["edges"] if edge["kind"] == "next"] == [
+        ("m:1", "m:4"),
+    ]
+
+    all_members = get("group", "session_id:notes", include_retracted=True)
+    assert all_members["nodes"][0]["count"] == 3
+    assert [node["id"] for node in all_members["nodes"][1:]] == ["m:4", "m:2", "m:1"]
+    assert all_members["truncated"] is False
+
+    focus = get("memory", "2")["nodes"][0]
+    assert focus["id"] == "m:2"
+    assert focus["focus"] is True
+    assert focus["state"] == "retracted"
+    assert focus["retracted_at"] == store.retrieve_payload(2, tenant="alpha")["invalidated_at"]
+    assert [node["id"] for node in get("file", "a2.md")["nodes"]] == ["f:11", "f:10"]
+    assert [node["id"] for node in get("entity", "Alice")["nodes"]] == ["e:Alice", "e:Atlas"]
+    assert [node["id"] for node in get("entity", "Alice", include_retracted=True)["nodes"]] == [
+        "e:Alice", "e:Atlas", "m:2",
+    ]
+
+    # a group whose only member is retracted exists: count 0 and a marker, not a 404; other tenants still 404
+    store.apply_payload_patches([PayloadPatch(id=2, set_values={"project": "solo"})], tenant="alpha")
+    solo = get("group", "project:solo")["nodes"]
+    assert [(node["id"], node["count"], node.get("only_retracted")) for node in solo] == [
+        ('g:project:str:"solo"', 0, True),
+    ]
+    assert get("group", "project:solo", include_retracted=True)["nodes"][0].get("only_retracted") is None
+    other = client.get("/api/console/map", headers=admin, params={
+        "focus_kind": "group", "focus": "project:solo", "tenant": "beta",
+    })
+    assert other.status_code == 404
 
 
 def test_console_map_access_and_validation(console):
@@ -916,6 +1061,7 @@ def test_console_map_graph_reads_scope_nodes_and_relationships():
         [{"point_id": "1", "path": "a.md", "index_root": "/notes"}], tenant="alpha",
     )
     graph.map_focus("file", "a.md", tenant="alpha")
+    graph.map_focus("file", "a.md", tenant="alpha", index_root="/root-b")
     graph.map_focus("tag", "notes", tenant="alpha")
     graph.map_neighbors(MapGraphNode(1, "file", "a.md"), tenant="alpha", limit=2)
     graph.map_neighbors(MapGraphNode(2, "tag", "notes"), tenant="alpha", limit=2)
@@ -923,13 +1069,22 @@ def test_console_map_graph_reads_scope_nodes_and_relationships():
     graph.query_triples(entity="Alice", tenant="alpha")
     graph.query_triples(memory_id="1", tenant="alpha")
 
-    lookup, batch, file, tag, file_walk, tag_walk, entity, memory = run.call_args_list
+    lookup, batch, file, rooted_file, tag, file_walk, tag_walk, entity, memory = run.call_args_list
     assert all(call.kwargs["tenant"] == "alpha" for call in run.call_args_list)
     assert "f.tenant = $tenant" in lookup.args[0]
     assert "UNWIND $memories AS memory" in batch.args[0]
     assert "f.point_id = memory.point_id" in batch.args[0]
     assert "f.tenant = $tenant" in batch.args[0]
-    assert "f.tenant = $tenant" in file.args[0]
+    assert file.args[0] == (
+        "MATCH (f:File) WHERE f.tenant = $tenant AND (f.path = $focus OR f.name = $focus) "
+        "RETURN id(f) AS key, f.name AS name, f.path AS path, f.index_root AS index_root "
+        "ORDER BY CASE WHEN f.path = $focus THEN 0 ELSE 1 END, key LIMIT 1"
+    )
+    assert file.kwargs == {"tenant": "alpha", "focus": "a.md"}
+    assert rooted_file.args[0] == file.args[0].replace(
+        "RETURN", "AND f.index_root = $index_root RETURN", 1,
+    )
+    assert rooted_file.kwargs == {**file.kwargs, "index_root": "/root-b"}
     assert "t:Tag {tenant: $tenant, name: $focus}" in tag.args[0]
     for call in (file_walk, tag_walk):
         assert all(f"{alias}.tenant = $tenant" in call.args[0] for alias in ("f", "n", "r"))
@@ -963,21 +1118,20 @@ def test_console_map_groups_and_session_timeline(console, console_map_graph, mon
         })
 
     client = make_client(graph_uri="bolt://graph")
-    memory = get(client, "memory", 1, depth=2).json()
+    memory = get(client, "memory", 1, depth=2, include_retracted=True).json()
     nodes = {node["id"]: node for node in memory["nodes"]}
     assert nodes["m:1"]["focus"] is True
     assert nodes["m:1"]["timestamp"] == "2026-01-01"
     assert nodes["m:1"]["session_id"] == "shared:session"
     assert nodes["m:1"]["project"] == "Atlas"
     assert nodes["t:notes"]["kind"] == "tag"
-    assert nodes['g:tags:str:"notes"']["kind"] == "group"
-    assert nodes['g:tags:str:"notes"']["count"] == nodes['g:tags:str:"todo"']["count"] == 1
+    assert nodes["t:notes"]["count"] == nodes["t:todo"]["count"] == 1
     assert nodes['g:project:str:"Atlas"']["count"] == 1
     assert not any(node.get("field") == "host" for node in nodes.values())
     assert "project" not in nodes["m:2"]
 
     session = "session_id:shared:session"
-    timeline = get(client, "group", session).json()
+    timeline = get(client, "group", session, include_retracted=True).json()
     assert timeline["nodes"][0] == {
         "id": 'g:session_id:str:"shared:session"', "kind": "group", "label": session, "field": "session_id",
         "value": "shared:session", "count": 4, "focus": True,
@@ -989,7 +1143,7 @@ def test_console_map_groups_and_session_timeline(console, console_map_graph, mon
     ]
     assert not timeline["truncated"]
     for caps in ({"group_limit": 2}, {"limit": 3}):
-        capped = get(client, "group", session, **caps).json()
+        capped = get(client, "group", session, include_retracted=True, **caps).json()
         assert capped["truncated"]
         assert capped["nodes"][0]["shown"] == 2
         assert capped["nodes"][0]["count"] == 4
@@ -1030,8 +1184,9 @@ def test_console_map_stops_work_at_node_cap(console, console_map_graph, monkeypa
     count.assert_not_called()
 
     body = client.get("/api/console/map", headers=admin, params=params).json()
-    tags = [node["value"] for node in body["nodes"] if node.get("field") == "tags"]
+    tags = [node["label"] for node in body["nodes"] if node["kind"] == "tag" and node.get("count")]
     assert tags == [str(i) for i in range(10)]
+    # graph tags at the last hop are not expanded, so they cost no count
     assert count.call_count == 10
 
 
@@ -1046,14 +1201,14 @@ def test_console_map_group_value_types(console):
         "focus_kind": "memory", "focus": "1",
     }).json()
     expected = {
-        'g:tags:str:"1"': {"m:1"}, "g:tags:int:1": {"m:1", "m:2"},
+        "t:1": {"m:1"}, "g:tags:int:1": {"m:1", "m:2"},
         "g:tags:float:1.0": {"m:1", "m:2", "m:4"}, "g:tags:bool:true": {"m:1", "m:5"},
     }
-    groups = {node["id"]: node["count"] for node in body["nodes"] if node["kind"] == "group"}
+    groups = {node["id"]: node["count"] for node in body["nodes"] if node["kind"] in ("group", "tag")}
     assert groups == {key: len(ids) for key, ids in expected.items()}
     for key, ids in expected.items():
         response = client.get("/api/console/map", headers=admin, params={
-            "focus_kind": "group", "focus": key,
+            "focus_kind": "group", "focus": 'g:tags:str:"1"' if key == "t:1" else key,
         })
         assert response.status_code == 200
         body = response.json()
@@ -1066,7 +1221,7 @@ def test_console_map_group_value_types(console):
     legacy = client.get("/api/console/map", headers=admin, params={
         "focus_kind": "group", "focus": "tags:1",
     }).json()
-    assert legacy["nodes"][0]["id"] == 'g:tags:str:"1"'
+    assert legacy["nodes"][0]["id"] == "t:1"
 
 
 def test_console_map_group_reads_are_bounded(console, monkeypatch):
@@ -1110,9 +1265,9 @@ def test_console_map_groups_share_read_budget(console, monkeypatch):
     ).json()
     assert body["truncated"] is body["budget_exhausted"] is True
     assert sum(call.kwargs["limit"] for call in scroll.call_args_list) == 5000
-    groups = {node["field"]: node for node in body["nodes"] if node["kind"] == "group"}
-    assert groups["tags"]["sampled"] is True
-    assert any(edge["source"] == "m:1009" and edge["target"] == groups["tags"]["id"]
+    tag = next(node for node in body["nodes"] if node["id"] == "t:notes")
+    assert tag["sampled"] is True
+    assert any(edge["source"] == "m:1009" and edge["target"] == tag["id"]
                for edge in body["edges"])
 
 

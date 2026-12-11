@@ -699,10 +699,12 @@ class VectorStore:
         info = self.client.get_collection(self.collection)
         return info.points_count or 0
 
-    def count_filtered(self, filters: dict[str, Any], *, tenant: str) -> int:
+    def count_filtered(
+        self, filters: dict[str, Any], *, tenant: str, hide_invalidated: bool = False,
+    ) -> int:
         return self.client.count(
             collection_name=self.collection,
-            count_filter=self._assemble_filter(filters, tenant=tenant, hide_invalidated=False),
+            count_filter=self._assemble_filter(filters, tenant=tenant, hide_invalidated=hide_invalidated),
             exact=True,
         ).count
 
