@@ -32,7 +32,7 @@ function nodeLabel(n){
 }
 function focusKindOf(n){return n.kind==="group"?["group",n.id]:
   n.kind==="memory"?["memory",n.id.slice(2)]:n.kind==="file"?["file",n.path||n.name||n.label,null,n.index_root]:
-  n.kind==="tag"?["tag",String(n.label||n.id.slice(2)).replace(/^#/,"")]:["entity",n.label||n.id.slice(2)];}
+  n.kind==="tag"?["tag",String(n.label||n.id.slice(2))]:["entity",n.label||n.id.slice(2)];}
 
 // ---- open / fetch ----
 // Search hit to map: the query stays as a chip with a way back to the same list and scroll position
