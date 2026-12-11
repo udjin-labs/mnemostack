@@ -31,16 +31,22 @@ Install the server extra: ``pip install 'mnemostack[server]'``.
 
 from __future__ import annotations
 
+import json
 import logging
 import math
 import os
 import sqlite3
 import threading
-from collections.abc import Callable
+from collections import deque
+from collections.abc import Callable, Iterator
 from contextlib import asynccontextmanager, closing
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from heapq import nlargest
+from itertools import islice, pairwise
 from pathlib import Path
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, Annotated, Any, cast
+from typing import TYPE_CHECKING, Annotated, Any, Literal, TypeVar, cast
 
 try:
     from fastapi import Body, Depends, FastAPI, Header, HTTPException, Query, Request
@@ -70,10 +76,12 @@ from mnemostack.embeddings.roles import (
     embed_query_via,
 )
 from mnemostack.graph.factory import make_graph_store
+from mnemostack.graph.store import GraphStore, MapGraphNode, Triple
 from mnemostack.ingest import coerce_point_ids, validate_remote_ids
 from mnemostack.jobs import JobConflictError, JobLockError, JobRunner, default_jobs_path
 from mnemostack.recall.filters import validate_filters
 from mnemostack.recall.pipeline import FileStateStore, InhibitionOfReturn, QLearningReranker
+from mnemostack.recall.validity import is_current, numeric_unit_for, parse_payload_instant
 from mnemostack.server import (
     AnswerRequest,
     AnswerResponse,
@@ -96,11 +104,13 @@ from mnemostack.stats import HourlyStats
 from mnemostack.vector import VectorStore
 from mnemostack.vector.qdrant import (
     TENANT_ID_KEY,
+    Hit,
     _hide_invalidated_condition,
     _tenant_condition,
 )
 
 log = logging.getLogger(__name__)
+_GraphRead = TypeVar("_GraphRead")
 _STATIC = Path(__file__).with_name("inspector_static")
 _SECURITY_HEADERS = {
     "Content-Security-Policy": (
@@ -237,8 +247,102 @@ class _ConsoleInvalidate(BaseModel):
     valid_until: str | None = Field(None, max_length=64)
 
 
+_MAP_SCAN_LIMIT = 2000
+_MAP_SCAN_BATCH = 250
+_MAP_READ_BUDGET = 5000
+
+
+@dataclass(frozen=True)
+class _MapGroup:
+    field: str
+    value: str | int | bool | float
+
+    @property
+    def key(self) -> str:
+        return f"{self.field}:{type(self.value).__name__}:{json.dumps(self.value)}"
+
+    @property
+    def label(self) -> str:
+        return f"{self.field}:{self.value}"
+
+    @property
+    def tag_name(self) -> str | None:
+        return self.value if self.field == "tags" and isinstance(self.value, str) else None
+
+    def matches(self, payload: dict[str, Any]) -> bool:
+        for value in _map_group_values(payload, self.field):
+            if isinstance(self.value, float):
+                # Qdrant's numeric range matches integers as well as floats.
+                if type(value) in (int, float) and value == self.value:
+                    return True
+            elif type(value) is type(self.value) and value == self.value:
+                return True
+        return False
+
+    @property
+    def filters(self) -> dict[str, Any]:
+        if isinstance(self.value, float):
+            return {self.field: {"gte": self.value, "lte": self.value}}
+        return {self.field: self.value}
+
+
+@dataclass(frozen=True)
+class _MapEntity:
+    name: str
+
+
+_MapItem = Hit | MapGraphNode | _MapGroup | _MapEntity
+
+
+def _map_group_values(payload: dict[str, Any], field: str) -> Iterator[str | int | bool | float]:
+    raw = payload.get(field)
+    for value in raw if isinstance(raw, list) else [raw]:
+        if isinstance(value, (str, int, bool, float)) and value != "":
+            if isinstance(value, float) and not math.isfinite(value):
+                continue
+            if type(value) is int and not -(2**63) <= value < 2**63:
+                continue
+            yield value
+
+
+def _map_group_focus(focus: str, fields: tuple[str, ...]) -> Iterator[_MapGroup]:
+    typed = focus.removeprefix("g:")
+    for field in fields:
+        prefix = f"{field}:"
+        if not typed.startswith(prefix):
+            continue
+        value_type, _, encoded = typed[len(prefix):].partition(":")
+        if value_type not in ("str", "int", "bool", "float"):
+            continue
+        try:
+            decoded = json.loads(encoded)
+        except (ValueError, RecursionError):
+            continue
+        for value in _map_group_values({field: decoded}, field):
+            group = _MapGroup(field, value)
+            if group.key == typed:
+                yield group
+                return
+
+    field, _, raw = focus.partition(":")
+    if field in fields and raw:
+        yield _MapGroup(field, raw)
+        try:
+            decoded = json.loads(raw)
+        except (ValueError, RecursionError):
+            return
+        for value in _map_group_values({field: decoded}, field):
+            if type(value) in (bool, int, float) and json.dumps(value) == raw:
+                yield _MapGroup(field, value)
+
+
 def build_inspector_app(config: ServerConfig | None = None) -> FastAPI:
     cfg = config or ServerConfig.from_env()
+    group_fields = tuple(dict.fromkeys(
+        field.strip()
+        for field in os.getenv("MNEMOSTACK_MAP_GROUP_FIELDS", "session_id,project,host,tags").split(",")
+        if field.strip()
+    ))
     # Admin console (issue/revoke keys, manage quotas) is unlocked by `--auth`,
     # which then requires an admin key on every /api call. Without --auth the
     # management stores aren't even opened — the console is a read-only browser.
@@ -559,6 +663,465 @@ def build_inspector_app(config: ServerConfig | None = None) -> FastAPI:
             except Exception as exc:
                 log.warning("memory graph lookup failed: %s", exc)
                 result["graph_error"] = str(exc) or type(exc).__name__
+        return result
+
+    @app.get("/api/console/map")
+    def console_map(
+        focus_kind: Literal["memory", "file", "tag", "group", "entity"],
+        focus: str,
+        focus_root: str | None = None,
+        tenant: Annotated[str | None, Query(min_length=1)] = None,
+        depth: Annotated[int, Query(ge=1, le=2)] = 1,
+        limit: Annotated[int, Query(ge=1, le=500)] = 200,
+        group_limit: Annotated[int, Query(ge=1, le=200)] = 50,
+        similar: bool = False,
+        similar_k: Annotated[int, Query(ge=1, le=20)] = 5,
+        include_retracted: bool = False,
+        _p=_admin,
+    ) -> dict[str, Any]:
+        scope = cast(str, _console_tenant(tenant, mutation=True))
+        uri = cfg.graph_uri
+        graph_error: str | None = None
+        if not uri and (focus_kind in ("file", "entity") or (focus_kind == "tag" and "tags" not in group_fields)):
+            return {"nodes": [], "edges": [], "truncated": False, "graph_available": False}
+
+        display_keys = (
+            cfg.text_key or "text", "text", "source", "invalidated_at",
+            cfg.timestamp_key, "session_id", "project", TENANT_ID_KEY,
+        )
+        expansion_keys = (*display_keys, "index_root", "indexed_at", *group_fields)
+
+        def graph_read(read: Callable[[GraphStore], _GraphRead]) -> _GraphRead | None:
+            nonlocal graph_error
+            if uri and graph_error is None:
+                try:
+                    return read(_get_graph(uri))
+                except Exception as exc:
+                    log.warning("console map graph lookup failed: %s", exc)
+                    graph_error = str(exc) or type(exc).__name__
+            return None
+
+        def memory_file(hit: Hit) -> MapGraphNode | None:
+            source = hit.payload.get("source")
+            root = hit.payload.get("index_root")
+            return graph_read(lambda graph: graph.map_memory_file(
+                str(hit.id),
+                path=source if isinstance(source, str) else None,
+                index_root=root if isinstance(root, str) else None,
+                tenant=scope,
+            ))
+
+        def graph_neighbors(node: MapGraphNode) -> list[tuple[MapGraphNode, str, bool]]:
+            return graph_read(lambda graph: graph.map_neighbors(
+                node, tenant=scope, limit=limit + 1,
+            )) or []
+
+        def graph_tag(name: str) -> MapGraphNode | None:
+            return graph_read(lambda graph: graph.map_focus("tag", name, tenant=scope))
+
+        collection_exists = store.collection_exists()
+        remaining_reads = _MAP_READ_BUDGET
+        budget_exhausted = False
+        truncated = False
+
+        def record_reads(count: int) -> None:
+            nonlocal remaining_reads
+            remaining_reads -= count
+
+        def scan(
+            filters: dict[str, Any], payload_keys: tuple[str, ...], *,
+            batch_size: int = _MAP_SCAN_BATCH, cap: int | None = None,
+        ) -> Iterator[Hit]:
+            max_points = remaining_reads if cap is None else min(cap, remaining_reads)
+            return store.scroll(
+                batch_size=batch_size, filters=filters, tenant=scope,
+                hide_invalidated=not include_retracted,
+                payload_keys=payload_keys, max_points=max_points, on_read=record_reads,
+            )
+
+        def count_memories(filters: dict[str, Any]) -> int:
+            return store.count_filtered(filters, tenant=scope, hide_invalidated=not include_retracted)
+
+        def file_memories(file: MapGraphNode) -> Iterator[Hit]:
+            nonlocal budget_exhausted, truncated
+            if not collection_exists or graph_error is not None:
+                return
+            sources = [file.path or file.name]
+            if file.path and file.name and file.index_root is not None and file.name != file.path:
+                sources.append(file.name)
+            for source in sources:
+                if source is None:
+                    continue
+                filters = {"source": source}
+                if file.index_root is not None:
+                    filters["index_root"] = file.index_root
+                if not has_room():
+                    return
+                page_size = max(32, limit - len(nodes))
+                read_allowance = remaining_reads
+                hits = scan(
+                    filters, expansion_keys if depth == 2 else (*display_keys, "index_root"),
+                    batch_size=page_size,
+                )
+                while has_room():
+                    page = list(islice(hits, page_size))
+                    if not page:
+                        break
+                    candidates = [
+                        hit for hit in page if hit.payload.get(TENANT_ID_KEY) == scope and all(
+                            hit.payload.get(key) == value for key, value in filters.items()
+                        )
+                    ]
+                    lookups = [
+                        {"point_id": str(hit.id), "path": source, "index_root": hit.payload.get("index_root")}
+                        for hit in candidates
+                    ]
+                    if lookups:
+                        def match_page(
+                            graph: GraphStore, page: list[dict[str, str | None]] = lookups,
+                        ) -> dict[str, int]:
+                            return graph.map_memory_file_keys(page, tenant=scope)
+
+                        matches = graph_read(match_page)
+                        if matches is None:
+                            return
+                        for hit in candidates:
+                            if matches.get(str(hit.id)) == file.key:
+                                yield hit
+                if remaining_reads == 0 and count_memories(filters) > read_allowance:
+                    budget_exhausted = truncated = True
+
+        def similar_memories(hit: Hit) -> Iterator[Hit]:
+            vector = store.retrieve_vector(hit.id, tenant=scope)
+            if vector is None:
+                return
+            hits = store.search(
+                vector, limit=similar_k + 1, min_score=-math.inf,
+                tenant=scope, hide_invalidated=not include_retracted,
+            )
+            yield from islice((
+                other for other in hits if str(other.id) != str(hit.id)
+                and other.payload.get(TENANT_ID_KEY) == scope
+                and (include_retracted or is_current(other.payload))
+            ), similar_k)
+
+        def get_memory(point_id: str | int) -> Hit | None:
+            payload = store.retrieve_payload(point_id, tenant=scope) if collection_exists else None
+            if payload is not None and payload.get(TENANT_ID_KEY) == scope:
+                return Hit(id=point_id, score=1.0, payload=payload)
+            return None
+
+        earliest = datetime.min.replace(tzinfo=timezone.utc)
+        timestamp_unit = numeric_unit_for(cfg.timestamp_format)
+
+        def memory_order(hit: Hit) -> tuple[datetime, datetime, str]:
+            indexed = parse_payload_instant(hit.payload.get("indexed_at")) or earliest
+            timestamp = parse_payload_instant(hit.payload.get(cfg.timestamp_key), numeric_unit=timestamp_unit)
+            return timestamp or indexed, indexed, str(hit.id)
+
+        def exists(group: _MapGroup) -> bool:
+            # a group of retracted memories still exists: it shows with an active count of 0
+            return collection_exists and store.count_filtered(group.filters, tenant=scope) > 0
+
+        def group_count(group: _MapGroup) -> int:
+            cache_key = group.key
+            if cache_key not in counts:
+                counts[cache_key] = count_memories(group.filters) if collection_exists else 0
+            return counts[cache_key]
+
+        def group_memories(
+            group: _MapGroup, payload_keys: tuple[str, ...], *, cap: int,
+        ) -> Iterator[Hit]:
+            for hit in scan(group.filters, (*payload_keys, group.field, TENANT_ID_KEY), cap=cap):
+                if hit.payload.get(TENANT_ID_KEY) == scope and group.matches(hit.payload):
+                    yield hit
+
+        nodes: dict[str, dict[str, Any]] = {}
+        edges: dict[tuple[Any, ...], dict[str, Any]] = {}
+        memories: dict[str, Hit] = {}
+        counts: dict[str, int] = {}
+        session_orders: dict[str, list[str]] = {}
+        queue: deque[tuple[str, _MapItem, int]] = deque()
+
+        def has_room() -> bool:
+            nonlocal truncated
+            if len(nodes) < limit:
+                return True
+            truncated = True
+            return False
+
+        def add_node(item: _MapItem, hops: int) -> str | None:
+            if isinstance(item, Hit):
+                node_id = f"m:{item.id}"
+            elif isinstance(item, _MapGroup):
+                node_id = f"g:{item.key}" if item.tag_name is None else f"t:{item.tag_name}"
+            elif isinstance(item, _MapEntity):
+                node_id = f"e:{item.name}"
+            elif item.kind == "file":
+                node_id = f"f:{item.key}"
+            else:
+                node_id = f"t:{item.name}"
+            if node_id in nodes:
+                return node_id
+            if not has_room():
+                return None
+            node: dict[str, Any]
+            if isinstance(item, Hit):
+                memories[node_id] = item
+                raw_text = item.payload.get(cfg.text_key or "text", item.payload.get("text"))
+                text = str(raw_text)[:200] if raw_text is not None else ""
+                node = {
+                    "kind": "memory", "label": text or str(item.id), "text": text,
+                    "source": item.payload.get("source"),
+                    "state": "active" if is_current(item.payload) else "retracted",
+                }
+                if not is_current(item.payload):
+                    node["retracted_at"] = item.payload.get("invalidated_at")
+                node.update({
+                    key: item.payload[key] for key in ("session_id", "project")
+                    if key in item.payload
+                })
+                if cfg.timestamp_key in item.payload:
+                    node["timestamp"] = item.payload[cfg.timestamp_key]
+            elif isinstance(item, _MapGroup):
+                if item.tag_name is None:
+                    node = {
+                        "kind": "group", "label": item.label, "field": item.field,
+                        "value": item.value, "count": group_count(item),
+                    }
+                else:
+                    node = {"kind": "tag", "label": item.tag_name, "count": group_count(item)}
+            elif isinstance(item, _MapEntity):
+                node = {"kind": "entity", "label": item.name, "name": item.name}
+            else:
+                node = {"kind": item.kind, "label": item.name or item.path}
+                if item.kind == "file":
+                    node.update(name=item.name, path=item.path)
+                    if item.index_root is not None:
+                        node["index_root"] = item.index_root
+                elif item.name is not None and "tags" in group_fields and hops < depth:
+                    node.update(label=item.name, count=group_count(_MapGroup("tags", item.name)))
+            nodes[node_id] = {"id": node_id, **node}
+            if hops == 0:
+                nodes[node_id]["focus"] = True
+            if hops < depth:
+                queue.append((node_id, item, hops))
+            return node_id
+
+        def add_edge(source: str, target: str, kind: str, **details: Any) -> None:
+            directed = kind != "similar"
+            if not directed and source > target:
+                source, target = target, source
+            key: tuple[Any, ...] = (source, target, kind)
+            if kind == "fact":
+                key += (details["predicate"], details["valid_from"], details["valid_until"])
+            edges.setdefault(key, {
+                "source": source, "target": target, "kind": kind, "directed": directed, **details,
+            })
+
+        def connect(
+            node_id: str, neighbor: _MapItem, hops: int, kind: str,
+            *, outgoing: bool = True, score: float | None = None,
+        ) -> bool:
+            other_id = add_node(neighbor, hops + 1)
+            if other_id is None:
+                return False
+            source, target = (node_id, other_id) if outgoing else (other_id, node_id)
+            add_edge(source, target, kind, **({"score": round(score, 3)} if score is not None else {}))
+            return True
+
+        def query_facts(
+            *, entity: str | None = None, memory_id: str | None = None,
+        ) -> list[Triple]:
+            return graph_read(lambda graph: graph.query_triples(
+                entity=entity, memory_id=memory_id, tenant=scope, limit=limit + 1,
+            )) or []
+
+        def expand_graph(node_id: str, node: MapGraphNode, hops: int) -> None:
+            for neighbor, kind, outgoing in graph_neighbors(node):
+                connect(node_id, neighbor, hops, kind, outgoing=outgoing)
+                if not has_room():
+                    break
+
+        def expand_group(node_id: str, group: _MapGroup, hops: int) -> None:
+            nonlocal budget_exhausted, truncated
+            count = nodes[node_id]["count"]
+            if count == 0:
+                return
+            if not has_room():
+                nodes[node_id]["shown"] = 0
+                return
+            keys = expansion_keys if hops + 1 < depth else (*display_keys, "indexed_at")
+            cap = min(_MAP_SCAN_LIMIT, remaining_reads)
+            if count > remaining_reads and cap == remaining_reads:
+                budget_exhausted = True
+            hits = list(group_memories(group, keys, cap=cap))
+            if count > cap:
+                nodes[node_id]["sampled"] = True
+            elif group.field == "session_id" and isinstance(group.value, str) and len(hits) == count:
+                session_orders[group.value] = [f"m:{hit.id}" for hit in sorted(hits, key=memory_order)]
+            kind = "in_group" if group.tag_name is None else "tag"
+            shown = 0
+            for hit in nlargest(group_limit, hits, key=memory_order):
+                if connect(node_id, hit, hops, kind, outgoing=False):
+                    shown += 1
+                if len(nodes) >= limit:
+                    break
+            if shown < count:
+                nodes[node_id]["shown"] = shown
+                truncated = True
+
+        def expand_facts(facts: list[Triple], hops: int, *, from_memory: bool = False) -> None:
+            nonlocal truncated
+            if len(facts) > limit:
+                truncated = True
+            for fact in facts[:limit]:
+                if not has_room():
+                    break
+                source = add_node(_MapEntity(fact.subject), hops + 1)
+                target = add_node(_MapEntity(fact.obj), hops + 1)
+                if source is not None and target is not None:
+                    add_edge(
+                        source, target, "fact", predicate=fact.predicate,
+                        valid_from=fact.valid_from, valid_until=fact.valid_until,
+                    )
+                memory_id = fact.properties.get("memory_id")
+                if memory_id is None or validate_remote_ids([memory_id]):
+                    continue
+                point_id = coerce_point_ids([memory_id])[0]
+                memory_node = f"m:{point_id}"
+                if memory_node not in nodes and not from_memory and has_room():
+                    hit = get_memory(point_id)
+                    if hit is not None and (include_retracted or is_current(hit.payload)):
+                        add_node(hit, hops + 1)
+                if memory_node in nodes:
+                    for endpoint in (source, target):
+                        if endpoint is not None:
+                            add_edge(memory_node, endpoint, "mentions")
+
+
+        focused: _MapItem | None = None
+        entity_facts: list[Triple] = []
+        if focus_kind == "memory":
+            if not validate_remote_ids([focus]):
+                focused = get_memory(coerce_point_ids([focus])[0])
+        elif focus_kind == "group":
+            candidates = list(_map_group_focus(focus, group_fields))
+            for group in candidates:
+                if group.tag_name is not None:
+                    focused = graph_tag(group.tag_name)
+                    if focused is not None:
+                        break
+                if group_count(group):
+                    focused = group
+                    break
+            else:
+                # no candidate with active memories: one with only retracted memories still exists
+                focused = next((group for group in candidates if exists(group)), None)
+        elif focus_kind == "entity":
+            entity_facts = query_facts(entity=focus)
+            if entity_facts:
+                focused = _MapEntity(focus)
+        elif focus_kind == "tag":
+            focused = graph_tag(focus)
+            if focused is None and "tags" in group_fields:
+                group = _MapGroup("tags", focus)
+                if exists(group):
+                    focused = group
+        else:
+            focused = graph_read(
+                lambda graph: graph.map_focus("file", focus, tenant=scope, index_root=focus_root)
+            )
+        if focused is not None:
+            focus_id = add_node(focused, 0)
+            tag_group = (
+                _MapGroup("tags", focused.name)
+                if isinstance(focused, MapGraphNode) and focused.kind == "tag" and focused.name
+                and "tags" in group_fields else None
+            )
+            if focus_id and nodes[focus_id].get("count") == 0 and (
+                isinstance(focused, _MapGroup) or (tag_group is not None and exists(tag_group))
+            ):
+                nodes[focus_id]["only_retracted"] = True   # it exists (see exists()), but no active member
+        elif graph_error is None:
+            raise HTTPException(status_code=404, detail=f"{focus_kind} not found")
+
+        while queue and has_room():
+            node_id, item, hops = queue.popleft()
+            if isinstance(item, Hit):
+                file = memory_file(item)
+                if file is not None:
+                    connect(node_id, file, hops, "from_file")
+                if similar and has_room():
+                    for other in similar_memories(item):
+                        connect(node_id, other, hops, "similar", score=other.score)
+                        if not has_room():
+                            break
+                if has_room():
+                    groups = (
+                        _MapGroup(field, member)
+                        for field in group_fields
+                        for member in islice(_map_group_values(item.payload, field), 10)
+                    )
+                    for group in groups:
+                        connect(node_id, group, hops, "in_group" if group.tag_name is None else "tag")
+                        if not has_room():
+                            break
+                if has_room():
+                    expand_facts(query_facts(memory_id=str(item.id)), hops, from_memory=True)
+            elif isinstance(item, _MapGroup):
+                # tagged memories first: graph files of a large tag must not fill the cap before them
+                expand_group(node_id, item, hops)
+                if hops > 0 and item.tag_name is not None and (tag := graph_tag(item.tag_name)) is not None:
+                    expand_graph(node_id, tag, hops)
+            elif isinstance(item, _MapEntity):
+                facts = entity_facts if hops == 0 else query_facts(entity=item.name)
+                expand_facts(facts, hops)
+            else:
+                if item.kind == "tag" and item.name is not None and "tags" in group_fields:
+                    expand_group(node_id, _MapGroup("tags", item.name), hops)
+                expand_graph(node_id, item, hops)
+                if item.kind == "file" and has_room():
+                    for hit in file_memories(item):
+                        connect(node_id, hit, hops, "from_file", outgoing=False)
+                        if not has_room():
+                            break
+
+        if "session_id" in group_fields:
+            sessions: dict[str, set[str]] = {}
+            for node_id, hit in memories.items():
+                session = hit.payload.get("session_id")
+                if isinstance(session, str) and session:
+                    sessions.setdefault(session, set()).add(node_id)
+            for session, visible in sessions.items():
+                if len(visible) < 2:
+                    continue
+                ordered = session_orders.get(session)
+                if ordered is None:
+                    group = _MapGroup("session_id", session)
+                    count = group_count(group)
+                    if count > remaining_reads:
+                        # An omitted point could sort anywhere within this session.
+                        budget_exhausted = truncated = True
+                        continue
+                    hits = list(group_memories(group, (cfg.timestamp_key, "indexed_at"), cap=count))
+                    if len(hits) != count:
+                        truncated = True
+                        continue
+                    ordered = [f"m:{hit.id}" for hit in sorted(hits, key=memory_order)]
+                for source, target in pairwise(ordered):
+                    if source in visible and target in visible:
+                        add_edge(source, target, "next")
+
+        result = {
+            "nodes": list(nodes.values()), "edges": list(edges.values()),
+            "truncated": truncated,
+            "graph_available": bool(uri) and graph_error is None,
+        }
+        if budget_exhausted:
+            result["budget_exhausted"] = True
+        if graph_error is not None:
+            result["graph_error"] = graph_error
         return result
 
     @app.post("/api/console/memory/{id}/invalidate", response_model=InvalidateResponse)

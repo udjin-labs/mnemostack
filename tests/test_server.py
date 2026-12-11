@@ -105,6 +105,7 @@ def _patched_app(
     config: ServerConfig | None = None,
     qdrant_reachable: bool = False,
     embedding_healthy: bool = True,
+    vector_store=None,
 ):
     """Build the FastAPI app with the heavy retrieval layers mocked out.
 
@@ -116,7 +117,9 @@ def _patched_app(
     import mnemostack.server as srv
 
     monkeypatch.setattr(
-        srv, "VectorStore", lambda **_: type("VS", (), {"count": lambda self: 0, "dimension": 3})()
+        srv, "VectorStore",
+        lambda **_: vector_store if vector_store is not None else
+        type("VS", (), {"count": lambda self: 0, "dimension": 3})(),
     )
 
     def _fake_probe(*_a, **_k):
@@ -800,6 +803,43 @@ def _auth_app(monkeypatch, tmp_path, **kw):
     )
     app, recaller = _patched_app(monkeypatch, config=cfg, **kw)
     return app, recaller, read_key, write_key, admin_key
+
+
+def test_triples_validates_memory_id_in_callers_tenant(monkeypatch, tmp_path):
+    from unittest.mock import Mock
+
+    from test_inspector import _seeded_store
+
+    import mnemostack.graph.factory as factory
+    from mnemostack.auth import FileKeyStore
+
+    graph = Mock()
+    graph.add_triples.return_value = [None]
+    monkeypatch.setattr(factory, "make_graph_store", Mock(return_value=graph))
+    keys_file = tmp_path / "keys.json"
+    _, key = FileKeyStore(keys_file).issue("alpha", ["write"])
+    app, _ = _patched_app(monkeypatch, vector_store=_seeded_store(), config=ServerConfig(
+        provider_name="fake", llm_name="none", graph_uri="bolt://graph",
+        auth_enabled=True, keys_file=str(keys_file),
+    ))
+    client = TestClient(app)
+    triple = {"subject": "Alice", "predicate": "OWNS", "object": "Atlas"}
+
+    def post(*ids):
+        return client.post("/triples", headers={"X-API-Key": key}, json={
+            "triples": [{**triple, "memory_id": memory_id} for memory_id in ids],
+        })
+
+    for memory_id in (3, 999, "invalid"):
+        response = post(1, memory_id)
+        assert response.status_code == 422
+        if memory_id != "invalid":
+            assert response.json() == {"detail": "triples[1]: memory_id not found"}
+    graph.add_triples.assert_not_called()
+    assert post("001").status_code == 200
+    written, = graph.add_triples.call_args.args
+    assert written[0]["properties"] == {"memory_id": "1"}
+    assert written[0]["tenant"] == "alpha"
 
 
 def test_feedback_endpoint_threads_tenant_under_auth(monkeypatch, tmp_path):

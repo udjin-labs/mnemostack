@@ -57,6 +57,7 @@ from mnemostack.observability.recorder import counter, histogram
 from mnemostack.quotas import enforce_points_quota
 from mnemostack.stats import HourlyStats, stats_file_from_env
 from mnemostack.vector import VectorStore
+from mnemostack.vector.qdrant import TENANT_ID_KEY
 
 DEFAULT_WINDOW_SEPARATOR = "\n"
 
@@ -801,6 +802,19 @@ def validate_remote_ids(ids: Sequence[Any]) -> str | None:
         elif not _REMOTE_UUID_RE.fullmatch(pid):
             return f"ids[{i}] must be a UUID or an unsigned 64-bit integer"
     return None
+
+
+def fact_memory_properties(
+    store: VectorStore, memory_id: str | int, *, tenant: str | None,
+) -> dict[str, str]:
+    """Resolve a fact's memory reference within the caller's vector scope."""
+    if problem := validate_remote_ids([memory_id]):
+        raise ValueError(problem.replace("ids[0]", "memory_id"))
+    point_id = coerce_point_ids([memory_id])[0]
+    payload = store.retrieve_payload(point_id, tenant=tenant) if store.collection_exists() else None
+    if payload is None or payload.get(TENANT_ID_KEY) != tenant:
+        raise ValueError("memory_id not found")
+    return {"memory_id": str(point_id)}
 
 
 #: One source-scoped lifecycle call processes at most this many points.

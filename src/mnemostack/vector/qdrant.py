@@ -24,6 +24,7 @@ from qdrant_client.models import (
     IsEmptyCondition,
     MatchValue,
     Modifier,
+    OrderBy,
     PayloadField,
     PayloadSchemaType,
     PointIdsList,
@@ -698,6 +699,15 @@ class VectorStore:
         info = self.client.get_collection(self.collection)
         return info.points_count or 0
 
+    def count_filtered(
+        self, filters: dict[str, Any], *, tenant: str, hide_invalidated: bool = False,
+    ) -> int:
+        return self.client.count(
+            collection_name=self.collection,
+            count_filter=self._assemble_filter(filters, tenant=tenant, hide_invalidated=hide_invalidated),
+            exact=True,
+        ).count
+
     def tenant_sample(self) -> list[Any] | None:
         """Up to two distinct ``tenant_id`` values — see :func:`tenant_sample`."""
         return tenant_sample(self.client, self.collection)
@@ -744,6 +754,21 @@ class VectorStore:
         if tenant is not None and payload.get(TENANT_ID_KEY) != tenant:
             return None
         return payload
+
+    def retrieve_vector(self, point_id: str | int, *, tenant: str) -> list[float] | None:
+        """Read the dense embedding of one point owned by the given tenant."""
+        found = self.client.retrieve(
+            collection_name=self.collection,
+            ids=[point_id],
+            with_payload=[TENANT_ID_KEY],
+            with_vectors=True,
+        )
+        if not found or (found[0].payload or {}).get(TENANT_ID_KEY) != tenant:
+            return None
+        vector: Any = found[0].vector
+        if isinstance(vector, dict):
+            vector = vector.get("")
+        return cast("list[float]", vector) if isinstance(vector, list) else None
 
     def retrieve_payload_fields(
         self,
@@ -829,11 +854,16 @@ class VectorStore:
         start_after: Any = None,
         index_root_guard: str | None = None,
         payload_keys: Sequence[str] | None = None,
+        order_by: OrderBy | None = None,
+        max_points: int | None = None,
+        on_read: Callable[[int], None] | None = None,
     ):
         """Iterate over points in the collection lazily.
 
         ``payload_keys`` selects plain payload fields; None or path-like keys
-        return full payloads.
+        return full payloads. An ordered scroll yields a single page.
+        ``max_points`` caps points fetched. ``on_read`` reports each raw page size
+        before yielding any hits.
 
         Memory-efficient: never loads the whole collection at once. Good for:
         - Re-indexing after schema changes
@@ -883,15 +913,20 @@ class VectorStore:
         # everything it has already seen.
         next_offset: Any = start_after
         first = True
-        while True:
+        while max_points is None or max_points > 0:
             points, next_offset = self.client.scroll(
                 collection_name=self.collection,
-                limit=batch_size,
+                limit=batch_size if max_points is None else min(batch_size, max_points),
                 offset=next_offset,
                 with_payload=_payload_selector(payload_keys) if payload_keys is not None else True,
                 with_vectors=with_vectors,
                 scroll_filter=qfilter,
+                order_by=order_by,
             )
+            if max_points is not None:
+                max_points -= len(points)
+            if on_read is not None:
+                on_read(len(points))
             dropped_cursor = False
             if first and start_after is not None:
                 # Qdrant's offset is inclusive; the caller asked for what
@@ -925,7 +960,7 @@ class VectorStore:
                     else None
                 )
                 yield Hit(id=pid, score=1.0, payload=pt.payload or {}, vector=vec)
-            if next_offset is None:
+            if next_offset is None or order_by is not None:
                 break
 
     def iter_ids(

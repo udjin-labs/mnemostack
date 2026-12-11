@@ -5,13 +5,123 @@ async function j(u,opts){
   opts=opts||{}; opts.headers=Object.assign({},opts.headers);
   if(KEY) opts.headers["X-API-Key"]=KEY;
   if(opts.body){opts.headers["Content-Type"]="application/json";}
-  const r=await fetch(u,opts);
+  const sent=KEY,r=await fetch(u,opts);
   const body=await r.text();
+  // an expired or revoked key on an unlocked console: back to the unlock screen, not a console that says "admin" while every call fails
+  if(r.status===401&&sent&&sent===KEY&&$("#keybar").hidden)lockConsole();   // only for the key in use now
+  // the key changed or the console locked while this was in flight: the reply never arrives, so no caller
+  // renders it, alerts it or writes a status for it
+  if(sent!==KEY)return new Promise(()=>{});
   if(!r.ok){let d;try{d=JSON.parse(body).detail}catch(e){d=body}
     const err=new Error((d||r.statusText)); err.status=r.status; throw err;}
   return body?JSON.parse(body):{};
 }
-function tenant(){return $("#tenant-manual").value.trim()||$("#tenant").value;}
+// ---- excerpts without Markdown, one rule for Browse, Search and the map ----
+// emphasis marks go only where they wrap text (*a*, **a**, _a_, ~~a~~, `a`): created_at, 2*3*4, a_b and __init__ stay
+// as written, and text inside `code` keeps its marks. A span is at most 200 characters, so long lines stay linear.
+const EMPH=/(^|[^\p{L}\p{N}_*~\\])(\*\*|__|\*|_|~~)(?=\S)([^\n]{0,199}?[^\s\\])\2(?![\p{L}\p{N}_])/gu;
+const keepEmph=(m,pre,mark,body)=>mark==="__"&&/^\w+$/.test(body)?m:pre+body;   // __init__ is a name, not bold
+function unwrap(s){
+  // code spans step aside as placeholders, so emphasis around them still goes and marks inside them stay
+  const code=[];s=s.replace(/`([^`\n]+)`/g,(m,c)=>"\uE000"+(code.push(c)-1)+"\uE001");
+  for(let k=0;k<3;k++){const t=s.replace(EMPH,keepEmph);if(t===s)break;s=t;}
+  return s.replace(/\uE000(\d+)\uE001/g,(m,i)=>code[i]);
+}
+// no leading "# ", no [[ ]], no link or image syntax, no HTML tags, no fences
+const plain=s=>String(s??"").replace(/^\s*(```|~~~).*$/gm,"").replace(/<(https?:\/\/[^\s<>]+)>/g,"$1")
+  .replace(/<(?:br|hr|div|li|tr|h[1-6]|blockquote|table)(?:\s[^<>\n]*)?\/?>|<p\s[^<>\n]*>|<\/(?:p|div|li|tr|h[1-6]|blockquote|table)\s*>/gi," ")   // block breaks become spaces
+  // HTML tags; a one-letter name right after a letter or digit in any script is a generic type (Vec<A>), not a tag
+  .replace(/(?:(?<![\p{L}\p{N}_])<(?:a|b|i|u|s|p)(?:\s[^<>\n]*)?\/?>|<(?:em|strong|br|hr|div|span|code|pre|ul|ol|li|h[1-6]|img|sup|sub|small|mark|kbd|blockquote|table|thead|tbody|tr|td|th|details|summary)(?:\s[^<>\n]*)?\/?>|<\/(?:a|b|i|u|s|p|em|strong|br|hr|div|span|code|pre|ul|ol|li|h[1-6]|img|sup|sub|small|mark|kbd|blockquote|table|thead|tbody|tr|td|th|details|summary)\s*>)/giu,"")
+  .replace(/!\[([^\]]*)\]\([^)]*\)/g,"$1").replace(/\[\[([^\]|]*)\|?([^\]]*)\]\]/g,(m,a,b)=>b||a).replace(/\[([^\]]*)\]\([^)]*\)/g,"$1")
+  .replace(/^\s*#{1,6}\s+/gm,"").replace(/^\s*>\s?/gm,"").replace(/^\s*(?:[-*+]|\d+[.)])\s+/gm,"")
+  // emphasis marks go, except inside URLs; a URL ends before closing marks and punctuation
+  .split(/(https?:\/\/[^\s<>]*[^\s<>*_~`.,;:!?)\]])/).map((part,i)=>i%2?part:unwrap(part)).join("").replace(/\s+/g," ").trim();
+// A memory's first Markdown heading is its title; the rest is the body. #tags in the body are pulled out for chips.
+function excerpt(s){
+  const lines=String(s??"").split("\n");let i=0;while(i<lines.length&&!lines[i].trim())i++;
+  const h=i<lines.length&&/^\s*#{1,6}\s+\S/.test(lines[i]);
+  const title=h?plain(lines[i]):"",rest=h?lines.slice(i+1).join("\n"):String(s??"");
+  const tags=[],text=plain(rest);const body=text.replace(/(^|\s)#(\p{L}[\p{L}\p{M}\p{N}_\-/]*)/gu,(m,pre,t)=>{tags.push(t);return pre;}).replace(/\s+/g," ").trim();
+  return {title,body,tags,text};
+}
+// one line: "Title · text" (Browse rows, map labels)
+function excerptLine(s){const x=excerpt(s);return x.title?x.title+(x.text?" · "+x.text:""):x.text;}
+// times read the same everywhere: "2026-12-11 09:22:59 UTC", the stored value in the tooltip
+const TIME_KEYS=new Set(["timestamp","indexed at","retracted at","valid from","valid until"]);
+function fmtTs(v){
+  const s=String(v).trim();let n;
+  // epoch seconds or milliseconds, read as the backend does: 1e12 and up is ms, and seconds past year 3000 are ms too
+  if(typeof v==="number"||/^-?\d+(\.\d+)?$/.test(s)){const x=Number(s);n=Math.abs(x)>=1e12||Math.abs(x)*1000>32503680000000?x:x*1000;}
+  else{const m=/^(\d{4}-\d{2}-\d{2})(?:[T ](\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?)(Z|[+-]\d{2}:?\d{2})?)?$/i.exec(s);
+    if(!m)return s;
+    if(!m[2])return m[1];   // a date alone stays a date
+    n=Date.parse(m[1]+"T"+m[2]+(m[3]||"Z"));   // no offset: UTC, as the backend reads it
+    // an impossible date or time (02-30, 24:00) is kept as stored, as the backend rejects it
+    if(!m[3]&&isFinite(n)&&new Date(n).toISOString().slice(0,16)!==(m[1]+"T"+m[2]).slice(0,16))return s;}
+  const d=new Date(n);if(isNaN(d.getTime()))return s;
+  return d.toISOString().replace("T"," ").replace(/\.\d+Z$/,"").replace(/Z$/,"")+" UTC";
+}
+// a definition row; times are shown readable, with the stored value as the tooltip
+function metaRow(dl,k,v,cls){if(v==null||v==="")return;const raw=typeof v==="object"?JSON.stringify(v):String(v);
+  const dd=el("dd",cls||"",TIME_KEYS.has(k)?fmtTs(v):raw);if(TIME_KEYS.has(k))dd.title=raw;dl.append(el("dt","",k),dd);}
+// ---- shared tenant: one picker in the rail, used by every tab ----
+let G_TENANT="", TENANTS=[], TENANTS_OK=false, UNSCOPED=0;
+function tenant(){return G_TENANT;}
+function tenantLabel(t){return t?"tenant "+t:TENANTS.length?"unscoped records":"all records";}
+// with tenants in the data, an empty tenant would make the server use its default tenant, not the unscoped
+// records the picker names: Search, Memory and Map ask for a real tenant instead
+function needsTenant(){return G_TENANT===""&&(TENANTS.length>0||!TENANTS_OK);}  // unknown list: stay safe
+const NEEDS_TENANT="Unscoped records can only be browsed. Pick a tenant at the top to search, open records or map.";
+function setTenant(t,opts){t=t==null?"":String(t);const s=$("#g-tenant");
+  for(const o of [...s.options])if(o.dataset.unlisted&&o.value!==t)o.remove();   // one typed tenant at a time
+  if(![...s.options].some(o=>o.value===t)){const o=document.createElement("option");o.value=t;
+    o.textContent=t?t+" (unlisted)":"Unscoped ("+UNSCOPED+")";o.dataset.unlisted="1";s.append(o);}
+  s.value=t;const changed=t!==G_TENANT;G_TENANT=t;
+  if(changed)clearTenantViews();
+  const unlisted=!!t&&!TENANTS.some(x=>x.id===t);
+  const ban=$("#g-banner");ban.hidden=!unlisted;ban.textContent=unlisted?"Tenant “"+t+"” is not in the tenant list loaded at sign-in (it holds up to 1,000 tenants). If the pages stay empty, check the id.":"";
+
+  $("#o-scope-one").textContent=t?"Tenant "+t:"Unscoped";
+  if(changed&&!(opts&&opts.silent))refreshForTenant(activeTab());}
+// A tenant change drops everything shown for the old tenant at once (and cancels its requests in flight);
+// each tab then loads the new tenant when it is shown (refreshForTenant). Nothing old stays on screen.
+function clearTenantViews(){
+  if(typeof SUGG_SEQ!=="undefined"){clearTimeout(SUGG_T);SUGG_SEQ++;$("#mp-sugg").hidden=true;}   // map suggestions belong to the old scope
+  SEARCH_SEQ++;ANSWER_SEQ++;LAST_SEARCH=null;
+  for(const id of ["#s-hits","#s-cmphits","#s-status","#s-err"])$(id).textContent="";
+  $("#s-ans").hidden=true;$("#s-trace").hidden=true;$("#s-cmpbox").hidden=true;
+  MEM_SEQ++;CUR_MEM=null;$("#m-card").hidden=true;$("#m-rawbox").hidden=true;$("#m-err").textContent="";$("#m-done").textContent="";
+  closeInspector();$("#rows").innerHTML="";BROWSE_T=null;BROWSE_SEQ++;
+  if(SEARCH_T!=null)SEARCH_T=CLEARED;CUR_TENANT=CLEARED;
+  if(typeof MAP==="object"){MAP.seq++;MAP.data=null;MAP.tenant=CLEARED;MAP.from=null;$("#mp-stage").classList.remove("loading");$("#mp-edges").textContent="";$("#mp-nodes").textContent="";
+    if(typeof closePanel==="function")closePanel();if(typeof renderChrome==="function")renderChrome();}
+}
+// a tab shows the picked tenant: reload it when it holds another tenant's data
+let BROWSE_T=null, SEARCH_T=null, BROWSE_SEQ=0;
+const CLEARED="\u0000cleared";   // "loaded for" marker after a tenant change: never equals a tenant
+function refreshForTenant(tab){
+  if(tab==="browse"&&BROWSE_T!==G_TENANT){loadOverview().catch(()=>{});loadRecords();}
+  if(tab==="overview")loadConsoleOverview();
+  if(tab==="search"&&SEARCH_T!=null&&SEARCH_T!==G_TENANT&&$("#s-q").value.trim())runSearch();
+  if(tab==="memory"&&MEM_ID&&MEM_ID===$("#m-id").value.trim()&&CUR_TENANT!==G_TENANT)loadMemory();
+  if(tab==="map"&&typeof MAP==="object"&&MAP.tenant!==G_TENANT){MAP.tenant=G_TENANT;if(MAP.focus)loadMap();}
+}
+// server errors in operator words
+function friendly(msg){msg=String(msg||"");
+  if(/without a tenant|tenant is required/i.test(msg))return "This needs one tenant. Pick it in the Tenant menu at the top.";
+  if(/must be a UUID/i.test(msg))return "Not a memory id. Use the UUID or number shown on a record.";
+  return msg;}
+function reduceMotion(){return !!(window.matchMedia&&matchMedia("(prefers-reduced-motion: reduce)").matches);}
+function lockConsole(){KEY="";
+  // the same reset as a tenant switch: requests in flight are dropped and every view, status and loading state
+  // is cleared, so after the next unlock each tab loads afresh when shown
+  clearTenantViews();$("#re-estout").textContent="";$("#re-cmpout").textContent="";
+  clearTimeout(JOBS_TIMER);$("#j-err").textContent="";   // no job poll without a key
+  for(const t of ["overview","browse","search","memory","map","keys","quotas","jobs","audit"])$("#tab-"+t).hidden=true;
+  $$("nav.tabs button").forEach(b=>{b.hidden=b.dataset.tab!=="browse";});
+  $("#g-tenant-box").hidden=true;$("#g-banner").hidden=true;
+  $("#keybar").hidden=false;$("#mode").textContent="auth required";$("#key").value="";
+  $("#keyerr").textContent="The console's key was rejected: it expired or was revoked. Paste a valid admin key.";$("#key").focus();}
 function effBurst(q){return q.burst!=null?q.burst:(q.max_rps!=null?Math.max(1,Math.ceil(q.max_rps)):null);}
 
 // ---- tabs ----
@@ -19,50 +129,64 @@ $$("nav.tabs button").forEach(b=>b.addEventListener("click",()=>{
   $$("nav.tabs button").forEach(x=>x.classList.remove("active"));b.classList.add("active");
   showTab(b.dataset.tab);
 }));
+// the rail's key hints follow the tab: each tab lists only the keys it answers to
+const KEY_HINTS={browse:[["/","search"],["j k","move"],["↵","open"],["esc","close"]],search:[["/","query"],["j k","move"],["m","open in map"]],
+  memory:[["/","memory id"]],map:[["← →","move along links"],["↵","select"],["F","focus here"],["+ −","zoom"],["/","search"],["esc","close panel"]]};
+function renderKeyHints(name){const box=$("#keys-help");if(!box)return;const hints=KEY_HINTS[name]||[];box.textContent="";
+  for(const [keys,label] of hints){const s=el("span");keys.split(" ").forEach(k=>{s.append(el("kbd","",k)," ");});s.append(label);box.append(s);}
+  box.hidden=!hints.length;}   // the theme switch above it stays on every tab
 function showTab(name){
+  renderKeyHints(name);
   $$("nav.tabs button").forEach(x=>x.classList.toggle("active",x.dataset.tab===name));
-  for(const t of ["overview","browse","search","memory","keys","quotas","jobs","audit"])$("#tab-"+t).hidden=(t!==name);
+  for(const t of ["overview","browse","search","memory","map","keys","quotas","jobs","audit"])$("#tab-"+t).hidden=(t!==name);
   if(name==="overview")loadConsoleOverview();
   if(name==="jobs"){loadJobs();loadAliases();}
+  if(name==="map"&&typeof fit==="function"&&MAP.data)requestAnimationFrame(fit);
+  if(name!=="overview")refreshForTenant(name);
 }
 
 // ---- browse ----
 async function loadTenants(){
   const d=await j("/api/tenants?limit=1000");$("#ver").textContent="v"+d.version;
-  const sel=$("#tenant");sel.innerHTML='<option value="">(unscoped)</option>';
   if(d.ok===false){$("#status").textContent=d.error||"tenant lookup failed";}
-  const dl=$("#tenant-ids");dl.textContent="";
-  for(const t of d.tenants){const o=document.createElement("option");o.value=t.id;o.textContent=t.id+" ("+t.count+")";sel.appendChild(o);
-    const o2=document.createElement("option");o2.value=t.id;dl.appendChild(o2);}
-  // First load only: open on the first tenant that has records instead of the (often empty) unscoped view.
-  if(!TENANT_PICKED){TENANT_PICKED=true;
-    const first=(d.tenants||[]).find(t=>t.count>0);
-    if(first&&!sel.value&&!$("#tenant-manual").value.trim())sel.value=first.id;}
+  TENANTS=d.tenants||[];TENANTS_OK=d.ok!==false;
+  try{UNSCOPED=Number((await j("/api/overview?tenant=")).points||0);}catch(e){UNSCOPED=0;}
+  // real tenants with counts; "Unscoped" only when records without a tenant exist
+  const sel=$("#g-tenant");sel.textContent="";
+  for(const t of TENANTS){const o=document.createElement("option");o.value=t.id;o.textContent=t.id+" ("+t.count+")";sel.appendChild(o);}
+  if(UNSCOPED){const o=document.createElement("option");o.value="";o.textContent="Unscoped ("+UNSCOPED+")";sel.appendChild(o);}
+  $("#g-tenant-box").hidden=false;
+  // first load: the first tenant that has records
+  let pick=G_TENANT;
+  if(!TENANT_PICKED){TENANT_PICKED=true;// first tenant with records; else unscoped records if any; else the first tenant
+    const first=TENANTS.find(t=>t.count>0);pick=first?first.id:UNSCOPED?"":(TENANTS[0]||{id:""}).id;}
+  setTenant(pick,{silent:true});
 }
 let TENANT_PICKED=false;
 async function loadOverview(){
-  const d=await j("/api/overview?tenant="+encodeURIComponent(tenant()));
+  const t=tenant(),d=await j("/api/overview?tenant="+encodeURIComponent(t));
+  if(t!==tenant())return;   // the tenant changed while this was loading
   const dep=(ok,label)=>`<div class="card"><b class="${ok===null?'off':ok?'ok':'bad'}">${ok===null?'—':ok?'up':'down'}</b>${label}</div>`;
   $("#cards").innerHTML=
-    `<div class="card"><b>${esc(Number(d.points||0).toLocaleString("en-US"))}</b>points</div>`+
+    `<div class="card"><b>${esc(Number(d.points||0).toLocaleString("en-US"))}</b>memories in ${esc(tenantLabel(t))}</div>`+
     `<div class="card"><b>${esc(Number(d.invalidated||0).toLocaleString("en-US"))}</b>retracted</div>`+
-    dep(d.qdrant,"qdrant")+dep(d.memgraph,"memgraph (graph)");
+    dep(d.qdrant,"Qdrant")+dep(d.memgraph,"Graph");
 }
 async function loadRecords(){
   closeInspector();$("#detail").textContent="";$("#status").textContent="loading…";
-  const p=new URLSearchParams({tenant:tenant(),limit:"50"});
+  BROWSE_T=tenant();const seq=++BROWSE_SEQ,p=new URLSearchParams({tenant:BROWSE_T,limit:"50"});
   if($("#q").value)p.set("q",$("#q").value);
   if($("#filters").value)p.set("filters",$("#filters").value);
-  let d;try{d=await j("/api/records?"+p);}catch(e){$("#status").textContent=e.message;return;}
+  let d;try{d=await j("/api/records?"+p);}catch(e){if(seq===BROWSE_SEQ)$("#status").textContent=e.message;return;}
+  if(seq!==BROWSE_SEQ)return;
   if(d.error){$("#status").textContent=d.error;$("#rows").innerHTML="";window._recs={};return;}
   $("#status").textContent=d.records.length+" record(s)"+(d.mode?" · "+d.mode:"");
   $("#rows").innerHTML=d.records.map(r=>
     `<tr class="${r.invalidated?'stale':''}" data-id="${esc(r.id)}" tabindex="0">
       <td class="c-dot"><span class="dot"></span></td>
-      <td class="txt"><span class="t1">${esc(String(r.text??"").slice(0,300))}</span><span class="t2">${esc(String(r.id).slice(0,12))}…</span></td>
-      <td class="src">${esc(r.source)}</td>
-      <td>${r.invalidated?'<span class="pill retracted">retracted</span>':''}</td></tr>`).join("")
-    ||'<tr><td></td><td colspan="3" class="muted">no records</td></tr>';
+      <td class="txt"><span class="t1">${r.invalidated?'<span class="pill retracted">retracted</span> ':''}${esc(excerptLine(String(r.text??"")).slice(0,300))}</span><span class="t2">${esc(String(r.id).slice(0,12))}…</span></td>
+      <td class="src">${esc(r.source)}</td></tr>`).join("")
+    ||'<tr><td></td><td colspan="2" class="muted">no records</td></tr>';
   window._recs=Object.fromEntries(d.records.map(r=>[r.id,r]));
 }
 // ---- browse inspector (drawer beside the list; the list keeps its scroll position) ----
@@ -77,33 +201,15 @@ function openInspector(tr){
   $("#b-text").textContent=r.text??"";
   const dl=$("#b-meta");
   if(dl){dl.textContent="";const p=r.payload||{};
-    const add=(k,v)=>{if(v==null||v==="")return;dl.append(el("dt","",k),el("dd","",typeof v==="object"?JSON.stringify(v):v));};
-    add("state",r.invalidated?"retracted":"active");add("source",r.source??p.source);add("tenant",p.tenant_id);
+    const add=(k,v)=>metaRow(dl,k,v);
+    add("state",r.invalidated?"retracted":"active");add("retracted at",p.invalidated_at);add("source",r.source??p.source);add("tenant",p.tenant_id);
     add("indexed at",p.indexed_at);add("timestamp",p.timestamp);add("session",p.session_id);add("project",p.project);}
-  $("#b-open").hidden=$('nav.tabs button[data-tab="memory"]').hidden;
+  $("#b-open").hidden=$('nav.tabs button[data-tab="memory"]').hidden||(needsTenant()&&!(r.payload||{}).tenant_id);
+  if($("#b-map"))$("#b-map").hidden=$("#b-open").hidden;
   $("#b-insp").hidden=false;
+  // narrow screens stack the drawer under the list: bring it into view
+  if(matchMedia("(max-width:1099px)").matches)$("#b-insp").scrollIntoView({block:"start",behavior:reduceMotion()?"auto":"smooth"});
   loadDrawerGraph(r);
-}
-function factText(f){
-  // Readable one-line form of a graph fact; the API's fact shape is passed through as is.
-  if(f==null||typeof f!=="object")return {main:String(f),extra:""};
-  const pick=(...ks)=>{for(const k of ks)if(f[k]!=null&&f[k]!=="")return [k,f[k]];return null;};
-  const sub=pick("subject","source","from","head","s"),rel=pick("predicate","relation","rel","type","p","edge"),obj=pick("object","target","to","tail","o");
-  const show=v=>typeof v==="object"?(v.name??v.id??JSON.stringify(v)):String(v);
-  const used=new Set([sub,rel,obj].filter(Boolean).map(x=>x[0]));
-  const extra=Object.entries(f).filter(([k,v])=>!used.has(k)&&v!=null&&v!=="").map(([k,v])=>k+" "+show(v)).join(" · ");
-  if(sub&&rel&&obj)return {main:show(sub[1])+"  "+show(rel[1])+"  "+show(obj[1]),extra};
-  return {main:Object.entries(f).filter(([,v])=>v!=null&&v!=="").map(([k,v])=>k+": "+show(v)).join(" · "),extra:""};
-}
-// Message for the graph-facts area, or "" when there are facts to list.
-function graphNote(d){
-  if(d.graph_error)return "Graph lookup failed: "+d.graph_error;
-  if(!d.graph_lookup_available)return "No graph configured.";
-  return Array.isArray(d.graph_facts)&&d.graph_facts.length?"":"none";
-}
-function renderFacts(ul,facts){
-  (facts||[]).forEach(f=>{const x=factText(f);const item=el("li","fact");item.appendChild(el("span","fact-main",x.main));
-    if(x.extra)item.appendChild(el("span","fact-extra mono",x.extra));ul.appendChild(item);});
 }
 let GRAPH_SEQ=0;
 async function loadDrawerGraph(r){
@@ -111,13 +217,10 @@ async function loadDrawerGraph(r){
   const seq=++GRAPH_SEQ;
   const admin=!$('nav.tabs button[data-tab="memory"]').hidden;
   box.hidden=!admin;if(!admin)return;
-  const ul=$("#b-graph"),note=$("#b-graph-note");ul.textContent="";note.textContent="loading…";
+  const ul=$("#b-graph"),note=$("#b-graph-note");ul.textContent="";
   const t=(r.payload||{}).tenant_id||tenant();
-  let d;try{d=await j("/api/console/memory/"+encodeURIComponent(r.id)+memQuery(t));}
-  catch(err){if(seq===GRAPH_SEQ)note.textContent=err.message;return;}
-  if(seq!==GRAPH_SEQ)return;
-  const msg=graphNote(d);if(msg){note.textContent=msg;return;}
-  note.textContent="";renderFacts(ul,d.graph_facts);
+  if(!t&&needsTenant()){note.textContent=NEEDS_TENANT;return;}
+  await loadConnections(r.id,t,ul,note,()=>seq===GRAPH_SEQ);
 }
 function closeInspector(){
   GRAPH_SEQ++;if($("#b-graph-box"))$("#b-graph-box").hidden=true;
@@ -127,9 +230,17 @@ function closeInspector(){
 $("#rows").addEventListener("click",e=>{const tr=e.target.closest("tr");if(!tr||!tr.dataset.id)return;openInspector(tr);});
 if($("#b-close"))$("#b-close").addEventListener("click",()=>{const id=INSP_ID;closeInspector();
   const tr=id!=null&&$$("#rows tr").find(x=>x.dataset.id===String(id));if(tr)tr.focus({preventScroll:true});});
-if($("#b-open"))$("#b-open").addEventListener("click",()=>{if(INSP_ID!=null)openMemory(INSP_ID,tenant());});
-$("#tenant").addEventListener("change",()=>{loadOverview();loadRecords();});
-$("#tenant-manual").addEventListener("change",()=>{loadOverview();loadRecords();});
+const recTenant=id=>{const r=window._recs&&window._recs[id];return (r&&(r.payload||{}).tenant_id)||tenant();};
+if($("#b-open"))$("#b-open").addEventListener("click",()=>{if(INSP_ID!=null)openMemory(INSP_ID,recTenant(INSP_ID));});
+if($("#b-map"))$("#b-map").addEventListener("click",()=>{if(INSP_ID!=null)openMap("memory",INSP_ID,recTenant(INSP_ID),"m:"+INSP_ID);});
+$("#m-map").addEventListener("click",()=>{if(CUR_MEM)openMap("memory",CUR_MEM.id,CUR_TENANT||"","m:"+CUR_MEM.id);});
+$("#g-tenant").addEventListener("change",()=>setTenant($("#g-tenant").value));
+// a tenant missing from the list (the list is capped) is typed in; Enter applies, Escape cancels
+$("#g-tenant-otherbtn").addEventListener("click",()=>{const i=$("#g-tenant-other"),open=i.hidden;i.hidden=!open;
+  $("#g-tenant-otherbtn").setAttribute("aria-expanded",String(open));if(open){i.value="";i.focus();}});
+$("#g-tenant-other").addEventListener("keydown",e=>{const i=$("#g-tenant-other");
+  if(e.key==="Enter"){e.preventDefault();const v=i.value.trim();if(!v)return;i.hidden=true;$("#g-tenant-otherbtn").setAttribute("aria-expanded","false");setTenant(v);$("#g-tenant").focus();}
+  if(e.key==="Escape"){e.preventDefault();e.stopPropagation();i.hidden=true;$("#g-tenant-otherbtn").setAttribute("aria-expanded","false");$("#g-tenant-otherbtn").focus();}});
 $("#go").addEventListener("click",loadRecords);
 $("#q").addEventListener("keydown",e=>{if(e.key==="Enter")loadRecords();});
 
@@ -139,7 +250,7 @@ async function loadKeys(){
   $("#k-rows").innerHTML=d.keys.map(k=>
     `<tr><td class="mono">${esc(k.id)}</td><td>${esc(k.tenant)}</td>
       <td>${(k.scopes||[]).map(s=>'<span class="pill">'+esc(s)+'</span>').join(" ")}</td>
-      <td>${esc(k.label||"")}</td><td class="muted">${esc(k.created_at||"")}</td>
+      <td>${k.label?esc(k.label):'<span class="muted">no label</span>'}</td><td class="muted">${esc(k.created_at?k.created_at.replace("T"," ").slice(0,16):"")}</td>
       <td class="muted">${esc(k.last_used_at?k.last_used_at.replace("T"," ").slice(0,16):"never")}</td>
       <td><button data-revoke="${esc(k.id)}">revoke</button></td></tr>`).join("")
     ||'<tr><td colspan="7" class="muted">no keys</td></tr>';
@@ -156,7 +267,7 @@ $("#k-issue").addEventListener("click",async()=>{
     $("#k-plain").hidden=false;
     $("#k-plain").innerHTML="key <b class='mono'>"+esc(d.key)+"</b> for <b>"+esc(d.tenant)+
       "</b> — <b>copy now, it is not shown again</b>";
-    $("#k-tenant").value="";$("#k-label").value="";await loadKeys();
+    $("#k-tenant").value="";$("#k-label").value="";await loadKeys();loadTenants().catch(()=>{});
   }catch(e){$("#k-err").textContent=e.message;}
 });
 $("#k-rows").addEventListener("click",async e=>{
@@ -205,10 +316,10 @@ $("#q-rows").addEventListener("click",async e=>{
 async function loadAudit(){
   const d=await j("/api/audit");
   if(!d.enabled){$("#a-status").textContent="auditing is off — set MNEMOSTACK_AUDIT_FILE and restart";$("#a-rows").innerHTML="";return;}
-  $("#a-status").textContent=d.skipped+" unparseable line(s) skipped"+(d.complete===false?" in the part read (earlier lines not checked)":"");
+  $("#a-status").textContent=(d.skipped?d.skipped+" unparseable line(s) skipped":"")+(d.complete===false?(d.skipped?" in the part read ":"")+"(earlier lines not checked)":"");
   $("#a-rows").innerHTML=d.events.slice().reverse().map(e=>
     `<tr><td class="ts">${esc((e.ts||"").replace("T"," ").slice(0,19))}</td><td>${esc(e.action)}</td>`+
-    `<td>${esc(e.actor)}</td><td>${esc(e.tenant??"")}</td><td>${esc(e.outcome)}</td>`+
+    `<td>${esc(e.actor)}</td><td>${e.tenant?esc(e.tenant):'<span class="muted">—</span>'}</td><td>${esc(e.outcome)}</td>`+
     `<td class="muted details" title="${esc(JSON.stringify(e.details||{}))}">${esc(JSON.stringify(e.details||{}))}</td></tr>`).join("");
 }
 $("#a-refresh").addEventListener("click",()=>loadAudit().catch(e=>{$("#a-status").textContent=e.message;}));
@@ -216,10 +327,15 @@ $("#a-refresh").addEventListener("click",()=>loadAudit().catch(e=>{$("#a-status"
 // ---- overview ----
 const fmtN=n=>Number(n||0).toLocaleString("en-US");
 let OVERVIEW_SEQ=0;
+// a degraded share at or above this is shown in the warning colour
+const DEGRADED_WARN_PCT=10;
 async function loadConsoleOverview(){
   const seq=++OVERVIEW_SEQ;
   $("#o-status").textContent="loading…";
-  const q=new URLSearchParams({hours:$("#o-hours").value});const t=$("#o-tenant").value.trim();if(t)q.set("tenant",t);
+  const one=O_SCOPE==="one"&&!!tenant();const t=one?tenant():"";
+  for(const b of $$("#o-scope button"))b.setAttribute("aria-pressed",String((b.dataset.s==="one")===one));
+  $("#o-scope-one").disabled=!tenant();
+  const q=new URLSearchParams({hours:$("#o-hours").value});if(t)q.set("tenant",t);
   let d,live;
   try{[d,live]=await Promise.all([j("/api/console/overview?"+q),j(t?"/api/overview?tenant="+encodeURIComponent(t):"/api/overview?all_tenants=true")]);}
   catch(e){if(seq===OVERVIEW_SEQ)$("#o-status").textContent=e.message;return;}
@@ -228,18 +344,18 @@ async function loadConsoleOverview(){
   const tot=d.totals||{};const pct=tot.searches?(100*tot.degraded/tot.searches):0;
   const ms=v=>v==null?"n/a":Math.round(v)+" ms";
   const cards=[
-    ["Memories",fmtN(live.points),fmtN(live.invalidated)+" retracted"],
-    ["Qdrant",live.qdrant===null?"n/a":live.qdrant?"up":"down",""],
-    ["Graph",live.memgraph===null?"not configured":live.memgraph?"up":"down",""],
+    ["Memories",fmtN(live.points),(t?"in tenant "+t:"in all tenants")+" · "+fmtN(live.invalidated)+" retracted"],
+    ["Qdrant",live.qdrant===null?"n/a":live.qdrant?"up":"down","",live.qdrant===false?"bad":""],
+    ["Graph",live.memgraph===null?"not configured":live.memgraph?"up":"down","",live.memgraph===false?"bad":""],
   ];
   if(d.history){
     cards.push(["Searches",fmtN(tot.searches),"in range"],
-      ["Degraded",pct.toFixed(1)+"%",fmtN(tot.degraded)+" searches"],
+      ["Degraded",pct.toFixed(1)+"%",fmtN(tot.degraded)+" searches",pct>=DEGRADED_WARN_PCT?"warn":""],
       ["Latency p50 / p95",ms(d.p50_latency_ms_estimate)+" / "+ms(d.p95_latency_ms_estimate),"estimate from buckets"],
       ["Embedded text",fmtN(d.embedded_chars)+" chars",d.embedding_cost_estimate!=null?"≈ $"+d.embedding_cost_estimate.toFixed(2)+" (estimate)":"no price set"]);
   }
   const k=$("#o-kpis");k.textContent="";
-  for(const [label,value,note] of cards){const c=el("div","card");c.append(el("b","",value),el("span","",label));if(note)c.appendChild(el("small","",note));k.appendChild(c);}
+  for(const [label,value,note,tone] of cards){const c=el("div","card");c.append(el("b",tone||"",value),el("span","",label));if(note)c.appendChild(el("small","",note));k.appendChild(c);}
   // chart: bucket hours into at most 48 columns
   const series=d.series||[];const chart=$("#o-chart");chart.textContent="";$("#o-axis").textContent="";
   if(!series.length){chart.appendChild(el("span","muted small","no data"));}
@@ -260,7 +376,8 @@ async function loadConsoleOverview(){
 }
 $("#o-refresh").addEventListener("click",loadConsoleOverview);
 $("#o-hours").addEventListener("change",loadConsoleOverview);
-$("#o-tenant").addEventListener("change",loadConsoleOverview);
+let O_SCOPE="all";
+for(const b of $$("#o-scope button"))b.addEventListener("click",()=>{O_SCOPE=b.dataset.s;loadConsoleOverview();});
 
 // ---- new tenant ----
 $("#nt-form").addEventListener("submit",async e=>{
@@ -276,7 +393,7 @@ $("#nt-form").addEventListener("submit",async e=>{
     const box=$("#nt-plain");box.hidden=false;box.textContent="";
     box.append("Tenant ",el("b","",d.tenant)," created. Key ",el("b","mono",d.key)," — copy it now, it is not shown again.");
     $("#nt-tenant").value=$("#nt-label").value=$("#nt-points").value=$("#nt-rps").value="";
-    await loadKeys();try{await loadQuotas();}catch(_){}}
+    await loadKeys();try{await loadQuotas();}catch(_){}loadTenants().catch(()=>{});}
   catch(err){$("#nt-err").textContent=err.message;}
 });
 
@@ -345,7 +462,7 @@ $("#re-cmp").addEventListener("click",async()=>{
     const grid=el("div","cmp");
     for(const r of d.results){grid.appendChild(el("div","q",r.question));
       for(const [label,hits] of [["current",r.source],["new",r.target]]){const col=el("div");col.appendChild(el("h3","",label));
-        const ol=el("ol");for(const h of hits)ol.appendChild(el("li","",String(h.text||"").slice(0,160)));col.appendChild(ol);grid.appendChild(col);}}
+        const ol=el("ol");for(const h of hits)ol.appendChild(el("li","",plain(h.text).slice(0,160)));col.appendChild(ol);grid.appendChild(col);}}
     out.appendChild(grid);}
   catch(e){out.textContent="";$("#re-err").textContent=e.message;}
 });
@@ -392,7 +509,7 @@ let LAST_SEARCH=null, SEARCH_SEQ=0, ANSWER_SEQ=0;
 function searchBody(){
   const b={query:$("#s-q").value.trim(),limit:parseInt($("#s-limit").value||"10",10),
     include_invalidated:$("#s-inv").checked};
-  const t=$("#s-tenant").value;if(t.trim())b.tenant=t;
+  const t=tenant();if(t)b.tenant=t;
   const a=$("#s-asof").value.trim();if(a)b.as_of=a;
   const f=$("#s-filters").value.trim();if(f)b.filters=JSON.parse(f);
   return b;
@@ -403,7 +520,10 @@ function renderHits(list,hits,query,compact,tenantId){
     const li=el("li",isRetracted(m)?"stale":"");
     li.appendChild(el("span","rank",i+1));
     const body=el("div","body");
-    body.appendChild(el("p","text",compact?String(m.text||"").slice(0,240):m.text));
+    const x=excerpt(m.text);
+    if(x.title)body.appendChild(el("p","hit-title",x.title));
+    body.appendChild(el("p","text",compact?x.text.slice(0,240):x.body));
+    if(x.tags.length&&!compact){const tg=el("div","hit-tags");for(const t of x.tags)tg.appendChild(el("span","tagchip","#"+t));body.appendChild(tg);}
     if(!compact){
       const meta=el("div","meta");
       (m.retrievers||[]).forEach(r=>meta.appendChild(el("span","chip",r)));
@@ -411,13 +531,14 @@ function renderHits(list,hits,query,compact,tenantId){
       if(m.source)meta.appendChild(el("span","",m.source));
       if(isRetracted(m))meta.appendChild(el("span","chip retracted","retracted"));
       body.appendChild(meta);
-      const why=whyBlock(m.id,i+1,m.score);if(why)body.appendChild(why);
+      var why=whyBlock(m.id,i+1,m.score);   // appended to the row after the actions, so it spans the full width
     }
     li.appendChild(body);
     if(!compact){
       const hitTenant=tenantId||String((m.metadata||{}).tenant_id||"");
       const acts=el("div","acts");
-      if(!String(m.id).startsWith("graph:"))acts.appendChild(btn("Open",()=>openMemory(m.id,hitTenant)));
+      if(!String(m.id).startsWith("graph:")){acts.appendChild(btn("Open",()=>openMemory(m.id,hitTenant)));
+        const mb=btn("Open in map",()=>{$$("#s-hits > li").forEach(x=>x.classList.toggle("sel",x===li));openMapFromSearch(m.id,hitTenant,query);},"map-btn");mb.title="Open in map (m)";mb.append(el("kbd","","m"));acts.appendChild(mb);}
       const fb=(signal,b)=>async()=>{
         try{await j("/api/console/feedback",{method:"POST",body:JSON.stringify(Object.assign(
           {hit_id:String(m.id),signal,query,sources:m.retrievers||[]},
@@ -426,7 +547,7 @@ function renderHits(list,hits,query,compact,tenantId){
         catch(e){alert(e.message);}};
       const up=el("button","","Useful");up.type="button";up.addEventListener("click",fb("useful",up));
       const down=el("button","","Wrong");down.type="button";down.addEventListener("click",fb("irrelevant",down));
-      acts.append(up,down);li.appendChild(acts);
+      acts.append(up,down);li.appendChild(acts);if(why)li.appendChild(why);
     }
     list.appendChild(li);
   });
@@ -497,14 +618,15 @@ function whyBlock(id,finalRank,finalScore){
   const fs=finalScore==null||isNaN(Number(finalScore))?null:Number(finalScore);
   if(finalRank!=null&&(!st.last||st.last.rank!==finalRank||(fs!=null&&st.last.score!=null&&Math.abs(fs-st.last.score)>1e-6)))
     steps.push({k:"result",v:(fs!=null?fmtS(fs)+" ":"")+"#"+finalRank});
-  steps.forEach((p,i)=>{if(i)r2.appendChild(el("span","arrow","→"));const c=el("span","why-cell"+(p.miss?" miss":""));c.append(el("span","",p.k),el("span","mono",p.v));r2.appendChild(c);});
+  steps.forEach((p,i)=>{const c=el("span","why-cell"+(p.miss?" miss":""));c.append(el("span","",p.k),el("span","mono",p.v));
+    if(!i){r2.appendChild(c);return;}const g=el("span","why-step");g.append(el("span","arrow","→"),c);r2.appendChild(g);});
   if(st.quiet)r2.appendChild(el("span","muted small",st.quiet+" step"+(st.quiet>1?"s":"")+" left it unchanged"));
   box.append(r1,r2);return box;
 }
 function renderTrace(d){
   const tr=d.trace||{};const box=$("#s-stages");box.textContent="";
   const rows=(tr.retrievers||[]).map(r=>({name:r.name,info:(r.ranked||[]).length+" hits"+(r.error?" · "+r.error:""),
-    ms:r.latency_ms,bad:!!r.error}));
+    ms:r.latency_ms,bad:!!r.error,hits:(r.ranked||[]).length}));
   const retried=!!tr.first_pass_fused;
   rows.push({name:retried?"fusion (first pass)":"fusion",info:(tr.first_pass_fused||tr.fused||[]).length+" ranked",ms:null,bad:false});
   let PRE_RERANK=null;
@@ -528,7 +650,7 @@ function renderTrace(d){
     row.append(el("span","name",r.name),el("span","muted",r.info),el("span","mono muted",r.ms!=null?Math.round(r.ms)+" ms":""));
     s.appendChild(row);
     if(r.ms!=null){const t=el("div","track");const f=el("div","fill"+(r.bad?" bad":""));
-      f.style.width=Math.max(2,100*(r.ms||0)/maxMs)+"%";t.appendChild(f);s.appendChild(t);}
+      f.style.width=r.hits===0&&!r.bad?"0":Math.max(2,100*(r.ms||0)/maxMs)+"%";t.appendChild(f);s.appendChild(t);}   // 0 hits: an empty track
     box.appendChild(s);
   });
   const notes=new Set(d.notes||[]);
@@ -537,6 +659,7 @@ function renderTrace(d){
   $("#s-trace").hidden=false;
 }
 async function runSearch(e){
+  if(typeof MAP==="object")MAP.from=null;   // the way back belongs to the list it came from
   if(e)e.preventDefault();
   $("#s-err").textContent="";$("#s-copied").textContent="";$("#s-ans").hidden=true;
   let body;try{body=searchBody();}catch(err){$("#s-err").textContent="filters must be JSON";return;}
@@ -545,14 +668,15 @@ async function runSearch(e){
   $("#s-status").textContent="searching…";ANSWER_SEQ++;
   $("#s-hits").textContent="";$("#s-cmphits").textContent="";
   $("#s-trace").hidden=true;$("#s-cmpbox").hidden=true;LAST_SEARCH=null;
-  const t0=performance.now(), seq=++SEARCH_SEQ;
+  if(needsTenant()){SEARCH_SEQ++;SEARCH_T=tenant();$("#s-status").textContent="";$("#s-err").textContent=NEEDS_TENANT;return;}
+  const t0=performance.now(), seq=++SEARCH_SEQ;SEARCH_T=tenant();
   let d;try{d=await j("/api/console/recall",{method:"POST",body:JSON.stringify(body)});}
-  catch(err){if(seq===SEARCH_SEQ){$("#s-status").textContent="";$("#s-err").textContent=err.message;}return;}
+  catch(err){if(seq===SEARCH_SEQ){$("#s-status").textContent="";$("#s-err").textContent=friendly(err.message);}return;}
   if(seq!==SEARCH_SEQ)return;
   LAST_SEARCH=body;LAST_TRACE=d.trace||null;
   const notes=new Set(d.notes||[]);const real=(d.degraded||[]).filter(x=>!notes.has(x));
-  $("#s-status").textContent=d.results.length+" result(s) · "+Math.round(performance.now()-t0)+" ms"+
-    (real.length?" · degraded: "+real.join(", "):"");
+  const st=$("#s-status");st.textContent=d.results.length+" result(s) · "+Math.round(performance.now()-t0)+" ms";
+  if(real.length){st.append(" · ");st.appendChild(el("span","chip warn","degraded: "+real.join(", ")));}
   renderHits($("#s-hits"),d.results,body.query,false,body.tenant||"");
   renderTrace(d);
   const firstHit=$("#s-hits > li:not(.muted)");if(firstHit)firstHit.classList.add("sel");   // show the first hit's scoring
@@ -567,11 +691,13 @@ $("#s-answer").addEventListener("click",async()=>{
   $("#s-err").textContent="";
   let body;try{body=searchBody();}catch(err){$("#s-err").textContent="filters must be JSON";return;}
   if(!body.query){$("#s-err").textContent="enter a query";return;}
+  if(needsTenant()){ANSWER_SEQ++;$("#s-ans").hidden=true;$("#s-err").textContent=NEEDS_TENANT;return;}
+  SEARCH_T=tenant();
   $("#s-ans").hidden=false;$("#s-ans").textContent="answering…";
   const seq=++ANSWER_SEQ;
   try{const d=await j("/api/console/answer",{method:"POST",body:JSON.stringify(body)});
     if(seq===ANSWER_SEQ)$("#s-ans").textContent=d.answer||"(no answer)";}
-  catch(err){if(seq===ANSWER_SEQ)$("#s-ans").textContent=err.status===501?"No answer model is configured on this server.":err.message;}
+  catch(err){if(seq===ANSWER_SEQ)$("#s-ans").textContent=err.status===501?"No answer model is configured on this server.":friendly(err.message);}
 });
 $("#s-copy").addEventListener("click",async()=>{
   if(!LAST_SEARCH)return;
@@ -582,19 +708,21 @@ $("#s-copy").addEventListener("click",async()=>{
 });
 
 // ---- memory record ----
-let CUR_MEM=null, CUR_TENANT="", MEM_SEQ=0;
+let CUR_MEM=null, CUR_TENANT="", MEM_SEQ=0, MEM_ID="";  // MEM_ID: the id last submitted
 function openMemory(id,tenantId){
-  showTab("memory");$("#m-id").value=id;$("#m-tenant").value=tenantId||"";loadMemory();
+  if(tenantId!=null)setTenant(tenantId,{silent:true});$("#m-id").value=id;
+  CUR_TENANT=tenant();showTab("memory");loadMemory();   // CUR_TENANT first, so showTab does not load it twice
 }
 function memQuery(t){return t?"?tenant="+encodeURIComponent(t):"";}
 async function loadMemory(e){
   if(e)e.preventDefault();
   $("#m-err").textContent="";$("#m-done").textContent="";
   const id=$("#m-id").value.trim();if(!id){$("#m-err").textContent="enter a memory id";return;}
-  const t=$("#m-tenant").value.trim()?$("#m-tenant").value:"";
+  const t=tenant();MEM_ID=id;CUR_TENANT=t;   // the tenant this request is for, recorded before it is sent
+  if(needsTenant()){MEM_SEQ++;CUR_TENANT=t;CUR_MEM=null;$("#m-card").hidden=true;$("#m-rawbox").hidden=true;$("#m-err").textContent=NEEDS_TENANT;return;}
   const seq=++MEM_SEQ;CUR_MEM=null;$("#m-card").hidden=true;$("#m-rawbox").hidden=true;
   let d;try{d=await j("/api/console/memory/"+encodeURIComponent(id)+memQuery(t));}
-  catch(err){if(seq===MEM_SEQ)$("#m-err").textContent=err.message;return;}
+  catch(err){if(seq===MEM_SEQ){CUR_TENANT=t;$("#m-err").textContent=err.status===404?"No memory with this id in "+tenantLabel(t)+". Pick another tenant at the top.":friendly(err.message);}return;}
   if(seq!==MEM_SEQ)return;
   CUR_MEM=d;CUR_TENANT=t;const p=d.payload||{};
   const badges=$("#m-badges");badges.textContent="";
@@ -603,12 +731,11 @@ async function loadMemory(e){
   badges.appendChild(el("span","mono muted",String(d.id)));
   $("#m-text").textContent=d.text??"(no text field)";
   const meta=$("#m-meta");meta.textContent="";
-  const add=(k,v)=>{if(v==null||v==="")return;meta.append(el("dt","",k),el("dd","",typeof v==="object"?JSON.stringify(v):v));};
+  const add=(k,v)=>metaRow(meta,k,v);
   add("source",p.source);add("timestamp",p.timestamp);add("indexed at",p.indexed_at);
   add("valid from",d.valid_from);add("valid until",d.valid_until);add("retracted at",d.invalidated_at);
   add("platform",p.platform);add("session",p.session_id);add("project",p.project);
-  {const g=$("#m-graph");g.textContent="";const note=graphNote(d);
-   if(note)g.textContent=note;else{const ul=el("ul","facts");renderFacts(ul,d.graph_facts);g.appendChild(ul);}}
+  {const seq=MEM_SEQ;loadConnections(d.id,t,$("#m-graph"),$("#m-graph-note"),()=>seq===MEM_SEQ&&CUR_MEM===d);}
   $("#m-retract").disabled=!!d.invalidated_at;
   $("#m-raw").textContent=JSON.stringify(p,null,2);
   $("#m-card").hidden=false;$("#m-rawbox").hidden=false;
@@ -624,17 +751,24 @@ async function memAction(fn,countKey,okText){
   $("#m-done").textContent=okText;return true;
 }
 const memUrl=suffix=>"/api/console/memory/"+encodeURIComponent(CUR_MEM.id)+suffix+memQuery(CUR_TENANT);
-async function reloadMemory(){if(!CUR_MEM)return;$("#m-id").value=String(CUR_MEM.id);$("#m-tenant").value=CUR_TENANT;const keep=$("#m-done").textContent;await loadMemory();$("#m-done").textContent=keep;}
+async function reloadMemory(){if(!CUR_MEM)return;$("#m-id").value=String(CUR_MEM.id);const keep=$("#m-done").textContent;await loadMemory();$("#m-done").textContent=keep;}
 $("#m-form").addEventListener("submit",loadMemory);
 // ---- curation dialog: Retract, Retract with end date, Delete permanently ----
 // One <dialog> (#cur-dialog) for all three; data-action says which is open.
 // It shows the record, a before/after diff of the fields that change and the scope; Delete needs the typed id.
 let CUR_ACTION=null;
+function isoDate(v){
+  const x=/^(\d{4})-(\d{2})-(\d{2})(?:[T ](\d{2})(?::(\d{2})(?::(\d{2})(?:\.\d+)?)?)?(?:Z|[+-]\d{2}:?\d{2})?)?$/.exec(v);
+  if(v.length>64||!x)return false;
+  const [y,m,d]=[+x[1],+x[2],+x[3]],dt=new Date(Date.UTC(2000,m-1,d));   // a leap year stands in for the calendar check
+  const leapOk=!(m===2&&d===29)||(y%4===0&&(y%100!==0||y%400===0));
+  return y>=1&&dt.getUTCMonth()===m-1&&dt.getUTCDate()===d&&leapOk&&(x[4]==null||+x[4]<24)&&(x[5]==null||+x[5]<60)&&(x[6]==null||+x[6]<60);}
 function openCuration(action){
   if(!CUR_MEM)return;
   const d=CUR_MEM, p=d.payload||{}, dlg=$("#cur-dialog");
   const until=$("#m-until").value.trim();
   if(action==="retract-until"&&!until){$("#m-err").textContent="enter a date";return;}
+  if(action==="retract-until"&&!isoDate(until)){$("#m-err").textContent="valid until must be an ISO date, for example 2026-12-31 or 2026-12-31T18:00Z";return;}
   CUR_ACTION={kind:action,until,seq:MEM_SEQ,id:String(d.id)};
   dlg.dataset.action=action;
   const title={retract:"Retract memory","retract-until":"Retract with end date",delete:"Delete permanently"}[action];
@@ -652,7 +786,7 @@ function openCuration(action){
   const impact=$("#cur-impact");impact.textContent="";
   const li=t=>impact.appendChild(el("li","",t));
   const scope=p.tenant_id||CUR_TENANT||"the default scope";
-  const nFacts=d.graph_lookup_available&&Array.isArray(d.graph_facts)?d.graph_facts.length:null;
+  const graph=!!d.graph_lookup_available;
   $("#cur-warn").hidden=true;$("#cur-typed-row").hidden=true;$("#cur-typed").value="";
   const btn=$("#cur-confirm");btn.className="primary";btn.disabled=false;
   if(action==="retract"||action==="retract-until"){
@@ -661,14 +795,14 @@ function openCuration(action){
     if(action==="retract-until")row("valid_until",d.valid_until||"—",until);
     li("1 memory in "+scope+". Other tenants are not touched.");
     li("The memory stays stored. Search skips it unless “include retracted” is ticked.");
-    if(nFacts!=null)li(nFacts+" linked graph fact"+(nFacts===1?"":"s")+" (this dialog does not change them).");
+    if(graph)li("Its connections in the graph (files, tags, facts) are not changed.");
     btn.textContent=action==="retract"?"Retract":"Retract until "+until;
     btn.className="warn-solid";
   }else{
     row("point","stored","deleted");
     li("Removes 1 memory from "+scope+". Other tenants are not touched.");
     li("Search will never return it again, with or without “include retracted”.");
-    if(nFacts!=null)li(nFacts+" linked graph fact"+(nFacts===1?"":"s")+".");
+    if(graph)li("Files, tags and entity facts in the graph stay; the facts lose their link to this memory.");
     const w=$("#cur-warn");w.hidden=false;
     w.textContent="This cannot be undone. Retract keeps the memory and its history; use it unless the data must be gone.";
     $("#cur-typed-row").hidden=false;
@@ -694,16 +828,17 @@ $("#cur-form").addEventListener("submit",async e=>{
     if(await memAction(()=>j(memUrl("/invalidate"),{method:"POST",body:JSON.stringify({valid_until:a.until})}),
       "invalidated","retracted, valid until "+a.until))await reloadMemory();
   }else if(a.kind==="delete"){
-    if(await memAction(()=>j(memUrl(""),{method:"DELETE"}),"deleted","deleted")){$("#m-card").hidden=true;$("#m-rawbox").hidden=true;CUR_MEM=null;}
+    if(await memAction(()=>j(memUrl(""),{method:"DELETE"}),"deleted","deleted")){$("#m-card").hidden=true;$("#m-rawbox").hidden=true;CUR_MEM=null;MEM_ID="";}
   }
 });
 $("#m-retract").addEventListener("click",()=>openCuration("retract"));
 $("#m-setuntil").addEventListener("click",()=>openCuration("retract-until"));
 $("#m-delete").addEventListener("click",()=>openCuration("delete"));
 $("#m-find").addEventListener("click",()=>{
-  if(!CUR_MEM)return;showTab("search");
+  if(!CUR_MEM)return;
   $("#s-q").value=String(CUR_MEM.text||"").slice(0,200);
-  $("#s-tenant").value=CUR_TENANT;$("#s-filters").value="";$("#s-asof").value="";$("#s-inv").checked=!!CUR_MEM.invalidated_at;runSearch();
+  setTenant(CUR_TENANT,{silent:true});$("#s-filters").value="";$("#s-asof").value="";$("#s-inv").checked=!!CUR_MEM.invalidated_at;
+  SEARCH_T=tenant();showTab("search");runSearch();
 });
 
 
@@ -747,12 +882,15 @@ document.addEventListener("keydown",e=>{
   }
   if(typing)return;
   if(e.key==="/"){
-    const f={browse:"#q",search:"#s-q",memory:"#m-id"}[activeTab()];
+    const f={browse:"#q",search:"#s-q",memory:"#m-id",map:"#mp-q"}[activeTab()];
     if(f&&!$(f).closest("[hidden]")){e.preventDefault();$(f).focus();$(f).select();}
     return;
   }
+  if(activeTab()==="map")return;   // the map stage has its own keys
   if(e.key==="j"){e.preventDefault();moveSel(1);return;}
   if(e.key==="k"){e.preventDefault();moveSel(-1);return;}
+  if(e.key==="m"&&activeTab()==="search"){const r=navRows().find(x=>x.classList.contains("sel")),b=r&&r.querySelector(".map-btn");
+    if(b){e.preventDefault();b.click();}return;}
   if(e.key==="Enter"){
     if(tag==="button"||tag==="a"||tag==="summary")return;   // let the focused control act
     if(tag==="tr"&&t.dataset.id&&t.closest("#rows")){e.preventDefault();openInspector(t);return;}
@@ -763,23 +901,26 @@ document.addEventListener("keydown",e=>{
 // ---- boot / auth ----
 async function loadBrowse(){await loadTenants();await loadOverview();await loadRecords();}
 async function probeManage(){
+  const key=KEY,live=()=>KEY===key;   // a lock (or a new key) during the probe stops it from changing the console
   // /api/keys is admin-only; 200 => admin console, 403 => read-only/no-auth mode,
   // 501 => admin console but keys are managed externally (verify-only backend,
   // e.g. OpenBao) — hide the Keys panel, keep quotas manageable.
-  try{await loadKeys();$('nav.tabs button[data-tab="keys"]').hidden=false;}
+  try{await loadKeys();if(live())$('nav.tabs button[data-tab="keys"]').hidden=false;}
   catch(e){
     if(e.status===403)return;          // not an admin console; stay read-only
     if(e.status!==501)throw e;         // 401 -> boot() keybar; others surface
   }
+  if(!live())return;
   $("#mode").textContent="admin";
   $('nav.tabs button[data-tab="overview"]').hidden=false;
   $('nav.tabs button[data-tab="search"]').hidden=false;
   $('nav.tabs button[data-tab="memory"]').hidden=false;
+  $('nav.tabs button[data-tab="map"]').hidden=false;
   $('nav.tabs button[data-tab="jobs"]').hidden=false;
   showTab("overview");
   // Quotas independently: a broken/unreadable quota store (503) must not hide the
   // otherwise-usable keys panel — and vice versa (external keys, local quotas).
-  try{await loadQuotas();$('nav.tabs button[data-tab="quotas"]').hidden=false;}
+  try{await loadQuotas();if(live())$('nav.tabs button[data-tab="quotas"]').hidden=false;}
   catch(e){/* leave the quotas tab hidden; the rest of the console still works */}
   // Audit tab is ALWAYS shown in admin mode: a configured-but-unreadable trail
   // must surface as a visible error (the read fails loud by design), not a
@@ -787,16 +928,19 @@ async function probeManage(){
   // own how-to-enable notice inside the tab.
   try{await loadAudit();}
   catch(e){$("#a-status").textContent="audit log unreadable: "+e.message;$("#a-rows").innerHTML="";}
-  $('nav.tabs button[data-tab="audit"]').hidden=false;
+  if(live())$('nav.tabs button[data-tab="audit"]').hidden=false;
 }
 async function boot(){
-  try{await loadBrowse();$("#keybar").hidden=true;await probeManage();}
+  try{await loadBrowse();$("#keybar").hidden=true;
+    if(!$$("main section[id^=tab-]").some(x=>!x.hidden))showTab("browse");   // after a lock every section is hidden
+    await probeManage();}
   catch(e){
-    if(e.status===401){$("#keybar").hidden=false;$("#mode").textContent="auth required";
-      if(KEY)$("#keyerr").textContent="invalid or non-admin key";}
+    if(e.status===401||e.status===403){$("#keybar").hidden=false;$("#mode").textContent="auth required";
+      if(KEY)$("#keyerr").textContent=e.status===403?"This key works, but it is not an admin key. The console needs an admin service key.":"This key is not valid.";}
     else $("#status").textContent=e.message;
   }
 }
-$("#keygo").addEventListener("click",()=>{KEY=$("#key").value.trim();$("#keyerr").textContent="";boot();});
+$("#keygo").addEventListener("click",()=>{KEY=$("#key").value.trim();$("#keyerr").textContent="";
+  if(!KEY){$("#keyerr").textContent="Paste a key first.";$("#key").focus();return;}boot();});
 $("#key").addEventListener("keydown",e=>{if(e.key==="Enter")$("#keygo").click();});
 boot();

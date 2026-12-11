@@ -761,6 +761,7 @@ On failure:
 | `obj` | `string` | Required | Object node or value. |
 | `valid_from` | nullable `string` | `null` | Optional ISO date when the fact starts being valid. |
 | `valid_until` | nullable `string` | `null` | Optional ISO date when the fact stops being valid. |
+| `memory_id` | nullable `string\|integer` | `null` | UUID or unsigned 64-bit point ID of an existing memory in the caller's tenant. The graph stores it on the fact as a canonical string. |
 | `restore` | `boolean` | `false` | Allow writing over a closed fact in `keep` mode. |
 
 **Return shape:**
@@ -792,6 +793,9 @@ On failure:
 ```
 
 Every failure carries `error_kind` (`invalid_argument` for contract violations — including the predicate shape and inverted validity intervals — `unauthorized` for key/scope failures, `ingest_policy` for content rejected by the ingest policy, `error` otherwise), matching `mnemostack_remember`.
+
+A malformed, unknown, or foreign-tenant `memory_id` returns `invalid_argument`
+with `status_code: 422` in the tool result.
 
 **Example usage scenario:** When a project handoff happens, write `subject: "alice", predicate: "owns", obj: "billing-api", valid_from: "2026-05-11"` so future temporal graph queries can recover ownership.
 

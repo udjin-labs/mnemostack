@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import date, datetime
-from typing import Any
+from typing import Any, Literal
 
 from ..recall.validity import graph_as_of_predicate, to_utc_instant, to_utc_iso
 
@@ -39,6 +39,29 @@ class Triple:
 #: Mirrors the vector store's ``tenant_id`` payload key so a graph result can be
 #: stamped and survive the recall ``filter_by_tenant`` backstop.
 TENANT_KEY = "tenant"
+
+_MEMORY_FILE_MATCH = (
+    "MATCH (f:File) "
+    "WHERE (f.point_id = $point_id OR f.path = $path "
+    "OR (f.name = $path AND f.index_root = $index_root)) "
+)
+_MEMORY_FILE_ORDER = (
+    "WITH f ORDER BY CASE WHEN f.point_id = $point_id THEN 0 "
+    "WHEN $index_root IS NOT NULL AND f.name = $path "
+    "AND f.index_root = $index_root THEN 1 ELSE 2 END LIMIT 1 "
+)
+
+
+@dataclass(frozen=True)
+class MapGraphNode:
+    key: int
+    kind: Literal["file", "tag"]
+    name: str | None
+    path: str | None = None
+    index_root: str | None = None
+
+
+_MAP_FILE = "id(f) AS key, f.name AS name, f.path AS path, f.index_root AS index_root"
 
 
 def _to_iso(value: str | date | datetime | None) -> str | None:
@@ -485,13 +508,7 @@ class GraphStore:
             file_scope = " AND f.tenant IS NULL"
             edge_scope = "WHERE n.tenant IS NULL AND r.tenant IS NULL "
         query = (
-            "MATCH (f:File) "
-            "WHERE (f.point_id = $point_id OR f.path = $path "
-            "OR (f.name = $path AND f.index_root = $index_root))"
-            f"{file_scope} "
-            "WITH f ORDER BY CASE WHEN f.point_id = $point_id THEN 0 "
-            "WHEN $index_root IS NOT NULL AND f.name = $path "
-            "AND f.index_root = $index_root THEN 1 ELSE 2 END LIMIT 1 "
+            f"{_MEMORY_FILE_MATCH}{file_scope} {_MEMORY_FILE_ORDER}"
             "MATCH (f)-[r:TAGGED|LINKS_TO]-(n) "
             f"{edge_scope}"
             "WITH f, r, n, startNode(r) = f AS outgoing "
@@ -505,6 +522,96 @@ class GraphStore:
         with self.driver.session(database=self.database) as session:
             return [dict(record) for record in session.run(query, **params)]
 
+    def map_memory_file(
+        self, point_id: str, *, path: str | None, index_root: str | None, tenant: str,
+    ) -> MapGraphNode | None:
+        """Resolve the source file with the same precedence as memory_file_facts."""
+        query = (
+            f"{_MEMORY_FILE_MATCH}AND f.tenant = $tenant "
+            f"{_MEMORY_FILE_ORDER}RETURN {_MAP_FILE}"
+        )
+        with self.driver.session(database=self.database) as session:
+            record = session.run(
+                query, point_id=point_id, path=path, index_root=index_root, tenant=tenant,
+            ).single()
+            return MapGraphNode(kind="file", **dict(record)) if record is not None else None
+
+    def map_memory_file_keys(
+        self, memories: list[dict[str, str | None]], *, tenant: str,
+    ) -> dict[str, int]:
+        """Resolve a page of chunks using the same precedence as map_memory_file."""
+        match = _MEMORY_FILE_MATCH + "AND f.tenant = $tenant " + _MEMORY_FILE_ORDER
+        for parameter in ("point_id", "path", "index_root"):
+            match = match.replace(f"${parameter}", f"memory.{parameter}")
+        query = (
+            "UNWIND $memories AS memory "
+            "CALL { WITH memory "
+            f"{match}RETURN id(f) AS key "
+            "} RETURN memory.point_id AS point_id, key"
+        )
+        with self.driver.session(database=self.database) as session:
+            return {
+                record["point_id"]: record["key"]
+                for record in session.run(query, memories=memories, tenant=tenant)
+            }
+
+    def map_focus(
+        self, kind: Literal["file", "tag"], focus: str, *, tenant: str,
+        index_root: str | None = None,
+    ) -> MapGraphNode | None:
+        """Find a named graph focus in the requested tenant, preferring exact paths."""
+        params: dict[str, Any] = {"tenant": tenant, "focus": focus}
+        if kind == "file":
+            root_filter = ""
+            if index_root is not None:
+                root_filter = "AND f.index_root = $index_root "
+                params["index_root"] = index_root
+            query = (
+                "MATCH (f:File) WHERE f.tenant = $tenant AND (f.path = $focus OR f.name = $focus) "
+                f"{root_filter}RETURN {_MAP_FILE} ORDER BY CASE WHEN f.path = $focus THEN 0 ELSE 1 END, key "
+                "LIMIT 1"
+            )
+        else:
+            query = (
+                "MATCH (t:Tag {tenant: $tenant, name: $focus}) "
+                "RETURN id(t) AS key, t.name AS name ORDER BY key LIMIT 1"
+            )
+        with self.driver.session(database=self.database) as session:
+            record = session.run(query, **params).single()
+            return MapGraphNode(kind=kind, **dict(record)) if record is not None else None
+
+    def map_neighbors(
+        self, node: MapGraphNode, *, tenant: str, limit: int,
+    ) -> list[tuple[MapGraphNode, str, bool]]:
+        """Return up to limit adjacent nodes with edge kinds and orientation."""
+        if node.kind == "file":
+            match = (
+                "MATCH (f:File)-[r:LINKS_TO|TAGGED]-(n) "
+                "WHERE ((type(r) = 'LINKS_TO' AND n:File) "
+                "OR (type(r) = 'TAGGED' AND n:Tag AND n.name IS NOT NULL AND startNode(r) = f)) "
+            )
+            kind = "CASE WHEN n:File THEN 'file' ELSE 'tag' END"
+        else:
+            match = "MATCH (f:Tag)<-[r:TAGGED]-(n:File) WHERE true "
+            kind = "'file'"
+        query = (
+            f"{match}AND id(f) = $key "
+            "AND f.tenant = $tenant AND n.tenant = $tenant AND r.tenant = $tenant "
+            "WITH f, n, collect(DISTINCT {kind: type(r), outgoing: startNode(r) = f}) AS edges "
+            f"RETURN id(n) AS key, {kind} AS kind, n.name AS name, n.path AS path, "
+            "n.index_root AS index_root, edges ORDER BY key LIMIT $limit"
+        )
+        with self.driver.session(database=self.database) as session:
+            neighbors = []
+            for record in session.run(query, key=node.key, tenant=tenant, limit=limit):
+                data = dict(record)
+                edges = data.pop("edges")
+                neighbor = MapGraphNode(**data)
+                for edge in edges:
+                    edge_kind = "file_link" if edge["kind"] == "LINKS_TO" else "tag"
+                    neighbors.append((neighbor, edge_kind, edge["outgoing"]))
+            return neighbors
+
     def query_triples(
         self,
         subject: str | None = None,
@@ -514,12 +621,17 @@ class GraphStore:
         limit: int = 100,
         *,
         tenant: str | None = None,
+        entity: str | None = None,
+        memory_id: str | None = None,
     ) -> list[Triple]:
         """Query triples with optional SPO filters and point-in-time constraint.
 
         If `as_of` is provided, returns only facts valid at that date
         (valid_from <= as_of < valid_until, with valid_until "current" treated
         as indefinite future). Legacy NULL markers are also treated as current.
+
+        The ``entity`` and ``memory_id`` selectors are for Entity-to-Entity facts.
+        ``entity`` matches either endpoint. ``memory_id`` matches the edge property.
 
         With ``tenant`` set, both endpoints are confined to that tenant
         (``s.tenant = $tenant AND o.tenant = $tenant``), so a scoped query can
@@ -533,6 +645,12 @@ class GraphStore:
         if obj:
             where_parts.append("o.name = $obj")
             params["obj"] = obj
+        if entity is not None:
+            where_parts.append("(s.name = $entity OR o.name = $entity)")
+            params["entity"] = entity
+        if memory_id is not None:
+            where_parts.append("r.memory_id = $memory_id")
+            params["memory_id"] = memory_id
         if tenant is not None:
             # Confine both endpoints AND the relationship to the tenant — the
             # boundary lives on nodes and edges, so an edge missing/mismatched on
@@ -551,8 +669,9 @@ class GraphStore:
 
         rel_pattern = f":{self._safe_rel(predicate)}" if predicate else ""
         where_clause = ("WHERE " + " AND ".join(where_parts)) if where_parts else ""
+        label = ":Entity" if entity is not None or memory_id is not None else ""
         query = (
-            f"MATCH (s)-[r{rel_pattern}]->(o) "
+            f"MATCH (s{label})-[r{rel_pattern}]->(o{label}) "
             f"{where_clause} "
             f"RETURN s.name AS subject, type(r) AS predicate, o.name AS obj, "
             f"r.valid_from AS valid_from, r.valid_until AS valid_until, "

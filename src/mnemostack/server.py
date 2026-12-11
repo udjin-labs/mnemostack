@@ -84,6 +84,7 @@ from mnemostack.ingest import (
     coerce_point_ids,
     ensure_remote_schema_keys,
     expand_remote_items,
+    fact_memory_properties,
     find_source_points,
     ingest_remote_items,
     validate_invalidate_options,
@@ -449,6 +450,7 @@ class TripleIn(BaseModel):
     object: str = Field(..., min_length=1, max_length=512)
     valid_from: str | None = Field(None, max_length=64)
     valid_until: str | None = Field(None, max_length=64)
+    memory_id: str | StrictInt | None = None
 
 
 class TriplesRequest(BaseModel):
@@ -2590,9 +2592,16 @@ def build_app(config: ServerConfig | None = None) -> FastAPI:
             )
             if problem:
                 raise HTTPException(status_code=400, detail=f"triples[{i}]: {problem}")
+        tenant = _tenant_of(principal)
+        properties: dict[int, dict[str, str]] = {}
+        for i, t in enumerate(req.triples):
+            if t.memory_id is not None:
+                try:
+                    properties[i] = fact_memory_properties(store, t.memory_id, tenant=tenant)
+                except ValueError as exc:
+                    raise HTTPException(status_code=422, detail=f"triples[{i}]: {exc}") from None
         if not cfg.graph_uri:
             raise HTTPException(status_code=503, detail="graph is not configured")
-        tenant = _tenant_of(principal)
         from mnemostack.graph.factory import make_graph_store
 
         try:
@@ -2625,8 +2634,9 @@ def build_app(config: ServerConfig | None = None) -> FastAPI:
                     valid_until=t.valid_until,
                     tenant=tenant,
                     keep_closed=keep_closed,
+                    **({"properties": properties[i]} if i in properties else {}),
                 )
-                for t in req.triples
+                for i, t in enumerate(req.triples)
             ]
             if keep_closed:
                 errors = gs.add_triples(triples, kept_closed=kept_closed)
