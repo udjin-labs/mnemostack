@@ -6,6 +6,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [3.8.0] - 2026-12-13
+
 ### Added
 - The admin console memory map shows tenant-scoped metadata groups, session
   timelines, and entity facts. Set `MNEMOSTACK_MAP_GROUP_FIELDS` to configure
