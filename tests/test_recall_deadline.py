@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import time
+from threading import Event
 from types import SimpleNamespace
 
 import pytest
@@ -536,16 +537,22 @@ def test_legacy_network_waits_are_bounded(monkeypatch, slow):
 
 @pytest.mark.parametrize("slow", ["queries", "documents", "search"])
 def test_answer_expansion_network_waits_keep_draft(monkeypatch, slow):
+    release_backend = Event()
+
+    def block(stage):
+        if slow == stage:
+            release_backend.wait(timeout=3.0)
+
     def embed_queries(*args):
-        time.sleep(0.3 if slow == "queries" else 0)
+        block("queries")
         return [[1.0]]
 
     def embed_documents(*args):
-        time.sleep(0.3 if slow == "documents" else 0)
+        block("documents")
         return [[1.0]]
 
     def search(*args, **kwargs):
-        time.sleep(0.3 if slow == "search" else 0)
+        block("search")
         return _Arm().search("q")
 
     monkeypatch.setattr("mnemostack.recall.answer.embed_queries_via", embed_queries)
@@ -555,9 +562,15 @@ def test_answer_expansion_network_waits_keep_draft(monkeypatch, slow):
     draft = Answer(text="draft", confidence=0.1)
     trace = RecallTrace(deadline=Deadline(0.1))
     start = time.monotonic()
-    answer, _ = gen._retry_with_expansion_answer("q", [], draft, "{context}\n{query}",
-                                               None, trace=trace)
-    assert answer is draft and time.monotonic() - start < 0.4
+    try:
+        answer, _ = gen._retry_with_expansion_answer(
+            "q", [], draft, "{context}\n{query}", None, trace=trace,
+        )
+        assert answer is draft
+        # A call waiting for the backend would take three seconds.
+        assert time.monotonic() - start < 2.0
+    finally:
+        release_backend.set()
     assert trace.degraded == ["recall:deadline"]
 
 
