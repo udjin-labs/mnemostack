@@ -67,7 +67,7 @@ from qdrant_client.models import Filter, IsEmptyCondition, PayloadField
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from mnemostack.auth import FileKeyStore
 
-from mnemostack import __version__, reembed
+from mnemostack import __version__, inspector_learning, reembed
 from mnemostack.config import provider_kwargs, quantization_kwargs
 from mnemostack.embeddings import get_provider
 from mnemostack.embeddings.roles import (
@@ -245,6 +245,16 @@ class _ConsoleFeedback(FeedbackRequest):
 
 class _ConsoleInvalidate(BaseModel):
     valid_until: str | None = Field(None, max_length=64)
+
+
+class _LearningRevoke(BaseModel):
+    """Only the practice, the version and scope the owner saw, and the typed id. No path or project."""
+
+    model_config = {"extra": "forbid"}
+    practice_id: str = Field(..., pattern=inspector_learning.PRACTICE_ID_PATTERN)
+    version: int = Field(..., ge=1)
+    scope: Literal["project", "personal", "trial"]
+    confirm: str = Field(..., max_length=80)
 
 
 _MAP_SCAN_LIMIT = 2000
@@ -1790,6 +1800,29 @@ def build_inspector_app(config: ServerConfig | None = None) -> FastAPI:
         except AuditLogError as e:
             raise HTTPException(status_code=503, detail=str(e)) from e
         return {"enabled": True, "events": events, "skipped": skipped, "complete": complete}
+
+    # Learning tab: only under --auth with one fixed local engine root and project from
+    # the server environment (see inspector_learning). Otherwise the routes do not exist.
+    learning_target = inspector_learning.target_from_env(auth_enabled=cfg.auth_enabled)
+    if learning_target is not None:
+
+        @app.get("/api/learning")
+        def learning_overview(_p=_admin) -> dict[str, Any]:
+            try:
+                return inspector_learning.overview(learning_target)
+            except inspector_learning.LearningError as e:
+                raise HTTPException(status_code=e.status, detail=e.detail) from None
+
+        @app.post("/api/learning/revoke")
+        def learning_revoke(body: _LearningRevoke, _p=_admin) -> dict[str, Any]:
+            if body.confirm.strip() != body.practice_id:
+                raise HTTPException(status_code=400, detail="type the practice id to confirm")
+            try:
+                return inspector_learning.revoke(
+                    learning_target, practice_id=body.practice_id, version=body.version, scope=body.scope,
+                )
+            except inspector_learning.LearningError as e:
+                raise HTTPException(status_code=e.status, detail=e.detail) from None
 
     return app
 

@@ -840,7 +840,7 @@ class AnswerGenerator:
             return vectors
 
         try:
-            vectors = embed() if deadline is None else deadline.run(
+            vectors: list[list[float]] = embed() if deadline is None else deadline.run(
                 embed, [], on_timeout=lambda: cast(RecallTrace, trace).mark("recall:deadline")
             )
         except Exception as exc:
@@ -867,7 +867,7 @@ class AnswerGenerator:
                 **tkw,
             )
 
-        merged_memories = search() if deadline is None else deadline.run(
+        merged_memories: list[RecallResult] = search() if deadline is None else deadline.run(
             search, [], on_timeout=lambda: cast(RecallTrace, trace).mark("recall:deadline")
         )
         # The fresh sub-recall bypassed any budget the caller applied to the

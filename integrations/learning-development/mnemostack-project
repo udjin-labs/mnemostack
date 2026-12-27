@@ -1,0 +1,434 @@
+#!/usr/bin/python3 -IB
+"""Use your existing Codex workspace router in the project you are standing in (Linux and WSL).
+
+    mnemostack-project                       read-only preview of the current directory
+    mnemostack-project --tree [--apply]      cover Git projects under this parent directory
+    mnemostack-project --tree --disable [--apply]   revoke this tree's coverage
+    mnemostack-project --coverage            read-only Codex coverage without paths or identifiers
+    mnemostack-project --apply               enroll this project
+    mnemostack-project --layout-on [--apply]    allow local layout checks for assisted repairs
+    mnemostack-project --layout-off [--apply]   stop those checks
+    mnemostack-project --disable [--apply]   stop this project, keep its history
+    mnemostack-project --restore [--apply]   restore a project stopped with --disable
+
+The router is found through its one hook command in the Codex profile. Its packaged files are checked against the
+installed SHA256SUMS, then that runtime's own ``setup_router.py`` does every project check and write. This file writes
+nothing, changes no setting, imports no history and never restores a project unless --restore --apply is given.
+The checksums detect a damaged or mixed installation, not an attacker who already controls your account.
+"""
+import sys
+
+if not (sys.flags.isolated and sys.flags.dont_write_bytecode):  # Before any import a current directory could shadow.
+    sys.exit("refused: run the installed command itself, or /usr/bin/python3 -IB FILE")
+
+import argparse  # noqa: E402
+import hashlib  # noqa: E402
+import json  # noqa: E402
+import os  # noqa: E402
+import shlex  # noqa: E402
+import stat  # noqa: E402
+import subprocess  # noqa: E402
+from pathlib import Path  # noqa: E402
+
+SCRIPTS = "integrations/learning-development"
+SETTINGS = (
+    ("learn_opening", "learn from opening prompts"),
+    ("outcomes", "learn from tool outcomes"),
+    ("trials", "offer trial guidance"),
+    ("patch_excerpts", "send source edit excerpts"),
+    ("infer_personal", "infer practices shared across your projects"),
+)
+
+
+class Refused(Exception):
+    pass
+
+
+def _need(condition: object, message: str) -> None:
+    if not condition:
+        raise Refused(message)
+
+
+def _canonical(value: str, name: str) -> Path:
+    _need(os.path.isabs(value) and os.path.realpath(value) == value, f"{name} must be an absolute path without symlinks")
+    return Path(value)
+
+
+def _private_dir(path: Path) -> None:
+    info = path.lstat()
+    _need(stat.S_ISDIR(info.st_mode) and info.st_uid == os.geteuid() and not info.st_mode & 0o077,
+          f"not a private directory: {path}")
+
+
+def _bytes(path: Path, forbidden: int) -> bytes:
+    info = path.lstat()
+    _need(stat.S_ISREG(info.st_mode) and info.st_uid == os.geteuid() and not info.st_mode & forbidden,
+          f"unsafe file: {path}")
+    return path.read_bytes()
+
+
+def verify(runtime: Path) -> None:
+    """The installed files are exactly those in SHA256SUMS, run by a system-owned interpreter."""
+    _private_dir(runtime)
+    listed = {}
+    for line in _bytes(runtime / "SHA256SUMS", 0o077).decode().splitlines():
+        digest, _, name = line.partition("  ")
+        _need(name and name not in listed and not os.path.isabs(name) and ".." not in Path(name).parts,
+              "malformed SHA256SUMS")
+        listed[name] = digest
+    _need({f"{SCRIPTS}/setup_router.py", f"{SCRIPTS}/universal_router.py"} <= set(listed), "incomplete SHA256SUMS")
+    # An unlisted module could shadow a listed or standard one. The venv holds no packages, only the listed .pth.
+    found = set()
+    for top in ("src", "integrations", "venv/lib"):
+        _need((runtime / top).is_dir(), f"missing in installed runtime: {top}")
+        for folder, dirs, files in os.walk(runtime / top):
+            _need(not any(os.path.islink(os.path.join(folder, d)) for d in dirs), f"linked directory in {folder}")
+            found |= {os.path.relpath(os.path.join(folder, f), runtime) for f in files}
+    _need(found == set(listed), "installed files differ from SHA256SUMS: "
+          + ", ".join(sorted(found ^ set(listed))[:3]))
+    for name, digest in listed.items():
+        _need(hashlib.sha256(_bytes(runtime / name, 0o022)).hexdigest() == digest, f"checksum mismatch: {name}")
+    python = Path(os.path.realpath(runtime / "venv/bin/python"))
+    info = python.stat()
+    _need(stat.S_ISREG(info.st_mode) and info.st_uid == 0 and not info.st_mode & 0o022,
+          f"interpreter is not a protected system file: {python}")
+    settings = _bytes(runtime / "venv/pyvenv.cfg", 0o022).decode().lower().split("\n")
+    _need("include-system-site-packages = false" in settings, "the runtime environment is not isolated")
+
+
+def locate(home: Path) -> tuple:
+    """(verified setup command, state, workspace) of the profile's single registered router."""
+    path = home / "hooks.json"
+    _need(os.path.lexists(path), f"no router is installed in {home}; see 'Install once' in ROUTER.md")
+    found = {hook["command"] for groups in json.loads(_bytes(path, 0o022)).get("hooks", {}).values()
+             for group in groups for hook in group.get("hooks", [])
+             if "universal_router.py" in str(hook.get("command"))}
+    _need(len(found) == 1, f"expected one router command in {path}, found {len(found)}")
+    command = found.pop()
+    argv = shlex.split(command)
+    _need(len(argv) > 3 and argv[1] == "-IB", "unrecognized router command")
+    router = _canonical(argv[2], "router")
+    runtime = router.parents[2]
+    _need(argv[0] == str(runtime / "venv/bin/python") and argv[2] == str(runtime / SCRIPTS / "universal_router.py"),
+          "the registered router is not a packaged runtime using its own interpreter")
+    state = _canonical(argv[argv.index("--config") + 1], "router config").parent
+    _private_dir(state)
+    record = json.loads(_bytes(state / "router-setup.json", 0o077))
+    _need(record.get("command") == command and record["binding"]["codex_home"] == str(home),
+          "the registered router differs from its recorded setup")
+    verify(runtime)
+    return [argv[0], "-IB", str(runtime / SCRIPTS / "setup_router.py")], state, record["binding"]["workspace"]
+
+
+def _invoke(argv: list) -> subprocess.CompletedProcess:
+    env = {k: os.environ[k] for k in ("HOME", "CODEX_HOME") if k in os.environ}
+    return subprocess.run(argv, capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=60, cwd="/",
+                          env=dict(env, PATH="/usr/bin:/bin", LC_ALL="C.UTF-8"))
+
+
+# Fixed program for the verified runtime only. All paths travel as arguments, never as Python source.
+# Reuse both the router's enrollment proof and the worker's effective consent check for a new turn now.
+_STATUS = """
+import sys, time
+from pathlib import Path
+scripts, state, project = sys.argv[1:]
+sys.path.insert(0, scripts)
+import universal_router as router
+
+base = Path(state)
+root = router.chosen_root(base, project)
+source = router.client_source(base, root, project)
+config = router.U._load(str(source["bridge_state"].parent / "bridge.json"), make_state=False)
+if config is None or config.root != root or config.project != source["project"]:
+    sys.exit(1)
+print("ON" if router.U._layout_context(config, time.time()) is not None else "off")
+"""
+
+
+def show_layout(setup: list, state: Path, project: str) -> None:
+    status = "unavailable"
+    try:
+        done = _invoke([setup[0], "-IB", "-c", _STATUS, str(Path(setup[2]).parent), str(state), project])
+        if done.returncode == 0 and done.stdout.strip() in ("ON", "off"):
+            status = done.stdout.strip()
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        pass  # A missing status must not prevent revocation.
+    print(f"Current layout grant: {status}")
+
+
+def run(setup: list, action: str, state: Path, project: str, apply: bool = False) -> tuple:
+    """(result, "") or (None, error) from the installed setup command, away from the project and the caller's PATH."""
+    argv = [*setup, action, "--state", str(state), "--project-root", project] + (["--apply"] if apply else [])
+    done = _invoke(argv)
+    if done.returncode:
+        return None, done.stderr.strip()[-500:] or f"{action} failed"
+    return json.loads(done.stdout), ""
+
+
+def layout(setup: list, state: Path, project: str, action: str, apply: bool) -> int:
+    """Only the verified router can validate enrollment and modify the separate project grant."""
+    def request(commit: bool) -> dict:
+        result, error = run(setup, action, state, project, apply=commit)
+        if result is None:
+            raise Refused("requires a router supporting project layout consent and an enrolled project. " + error)
+        _need(result.get("action") == action and result.get("apply") is commit
+              and result.get("project_root") == project and result.get("access") and result.get("cloud"),
+              "unsupported router layout response")
+        return result
+
+    request(False)
+    print(f"Project: {project}")
+    show_layout(setup, state, project)
+    if action == "layout-on":
+        print("Allow local directory names and metadata checks in the edited files' parent directories.")
+        print("No recursive scan or file content reads. Sibling names stay local.")
+        print("OpenAI can receive the filtered request and correction, check names, artifact templates,")
+        print("rules and counts. Only new interactive Codex work in this project can use this grant.")
+        print("A checked repair may lead to trial guidance. No automatic edits.")
+    else:
+        print("Stop future layout checks for this project. In-flight requests may finish.")
+        print("Existing trials and other learning settings stay in place.")
+    if not apply:
+        print(f"Preview only. Nothing was changed. Repeat with --{action} --apply to confirm.")
+        return 0
+    request(True)
+    print("Layout checks allowed." if action == "layout-on" else "Layout grant removed or already absent.")
+    return 0
+
+
+def show(result: dict, state: Path, workspace: str) -> None:
+    print(f"Project:   {result['project_root']}\nWorkspace: {workspace} (approved)\nState:     {state}")
+    settings(result)
+    if result.get("enrolled_only") is False:
+        print("Note: this router serves every direct child of the workspace, so a first Codex prompt here enrolls it too.")
+
+
+def settings(result: dict) -> None:
+    print("Settings inherited from the router:")
+    for key, label in SETTINGS:
+        value = result.get(key)
+        print(f"  {'ON' if value is True else 'off' if value is False else 'not reported':<12} {label}")
+    print("Privacy: filtered prompt and action excerpts can be sent to OpenAI. Personal practices are shared with\n"
+          "your other projects on this router. Earlier sessions are not imported.")
+
+
+def tree_request(setup: list, state: Path, parent: str, enable: bool, commit: bool) -> dict:
+    action = "tree-on" if enable else "tree-off"
+    argv = [*setup, action, "--state", str(state), "--tree", parent]
+    done = _invoke(argv + (["--apply"] if commit else []))
+    if done.returncode:
+        raise Refused(done.stderr.strip()[-500:] or "router cannot manage this tree")
+    result = json.loads(done.stdout)
+    _need(result.get("action") == action and result.get("apply") is commit and result.get("tree") == parent
+          and type(result.get("already_enabled")) is bool and result.get("enabled") is enable
+          and all(type(result.get(key)) is bool for key, _ in SETTINGS), "unsupported router tree response")
+    return result
+
+
+def tree(setup: list, state: Path, parent: str, enable: bool, apply: bool) -> int:
+    """Manage one directory tree, never infer broad consent from an ordinary enrollment."""
+    plan = tree_request(setup, state, parent, enable, False)
+    print(f"Git project tree: {parent}")
+    print("Current tree coverage:", "ON" if plan["already_enabled"] else "off")
+    if enable:
+        if os.path.lexists(Path(parent) / ".git"):
+            print("Allow only this Git checkout and its working subdirectories. Nested repositories are excluded.")
+        else:
+            print("Allow current and future eligible Git projects at any depth below this directory only.")
+        print("The first eligible terminal Codex prompt can enroll a project. No history import or layout grant.")
+        settings(plan)
+    else:
+        print("Stop access through this tree only. Keep history, other trees and independent approvals.")
+    if plan["already_enabled"] is enable:
+        print("This tree is already in the requested state. Nothing was changed.")
+        return 0
+    if not apply:
+        command = "--tree" if enable else "--tree --disable"
+        print(f"Preview only. Nothing was changed. After review, repeat with {command} --apply.")
+        return 0
+    tree_request(setup, state, parent, enable, True)
+    print("Git tree coverage enabled." if enable else "Git tree coverage disabled.")
+    return 0
+
+
+def explain(asked: str, error: str, setup: list, state: Path, project: str, workspace: str) -> int:
+    """Name the project's current state after a refused preview, using read-only previews only."""
+    if asked != "restore" and run(setup, "enable-project", state, project)[0] is not None:
+        print("This project is disabled. Nothing was changed. To restore it, review --restore, then add --apply.")
+        return 0 if asked == "disable" else 2
+    if asked != "enroll":
+        current = run(setup, "enroll", state, project)[0]
+        if current is not None and not current["already_enrolled"]:
+            raise Refused(f"this project is not enrolled, so there is nothing to {asked}")
+        if current is not None and asked == "restore":
+            print("This project is already active. Nothing to do.")
+            return 0
+    if "admission refused" in error:
+        if coverage(setup, state, project) == "tree_auto":
+            print("Covered by a Git tree. Send a normal terminal Codex task here to enroll automatically.")
+            return 0 if asked == "enroll" else 2
+        error += (f"\nOnly an unchanged, non-hidden direct child of {workspace} can be used. Run this from the project's"
+                  " top directory.")
+    raise Refused(error)
+
+
+# Static probe inside the verified router environment, never in the caller's Python or import path.
+# Return only a closed status code. No transcript, project content, runner or model access.
+_COVERAGE = """
+import os, sys
+from pathlib import Path
+scripts, state, cwd = sys.argv[1:]
+sys.path.insert(0, scripts)
+import universal_router as router
+import setup_router as setup
+
+def probe():
+    base = Path(state)
+    binding = router.workspace_binding(base)
+    data = binding[0]
+    workspace = Path(data["workspace"])
+    here = router._canonical(cwd)
+    inside = any(router._same_dir(p, workspace) for p in (here, *here.parents))
+    if router._same_dir(here, workspace):
+        return "workspace"
+    tree = False
+    if hasattr(router, "tree_root") and data.get("enrolled_only") is True:
+        try:
+            root = router._codex_root(base, data, cwd)
+        except (OSError, ValueError, setup.Refused):
+            if not inside:
+                return "outside"
+            root = router._project(workspace, cwd, base)
+            if router._enrolled(base, router._child(base, root, data).project):
+                return "unknown"
+        else:
+            if os.path.lexists(base / "tree.json"):
+                router._optional(base / "engine" / router.S.ENROLLMENTS)
+                registry, _ = router.S._registry(base / "engine")
+                entry = (registry or {}).get("projects", {}).get(router._child(base, root, data).project)
+                tree = entry is None or "tree" in entry
+                if tree:
+                    binding = router._binding(base, root, cwd, tree=True)
+    elif inside:
+        root = router._project(workspace, cwd, base)
+    else:
+        return "outside"
+    child = router._child(base, root, data)
+    identity = router._identity(root)
+    if not os.path.lexists(child.path.parent):
+        router._enroll(child, Path(data["codex_home"]), data["user_scope"], True, identity, verify_only=True,
+                       infer_personal=data.get("infer_personal", False) is True,
+                       **({"tree": router._tree_scope(base, data, root)} if tree else {}))
+        if router._enrolled(base, child.project):
+            return "unknown"
+        if tree:
+            return "tree_auto"
+        return "needs" if data.get("enrolled_only") else "auto"
+    try:
+        router.client_source(base, root, cwd, **({"tree": True} if tree else {}))
+    except (OSError, ValueError, RuntimeError, setup.Refused):
+        setup._toggle_project(child, binding, identity, restore=True, apply=False)
+        return "disabled"
+    if not router._optional(child.state, directory=True):
+        return "tree_cold" if tree else "cold"
+    rows = setup._journal(child.state / "prompts.jsonl")
+    if any(r.get("client", "codex") != "codex" or r.get("engine", "local") != "local" for r in rows or []):
+        return "unknown"
+    return ("tree_" if tree else "") + ("recorded" if rows else "cold")
+
+print(probe())
+"""
+
+_MESSAGES = {
+    "outside": "outside the approved workspace. Start terminal Codex inside an enrolled project.",
+    "tree_auto": "Git tree covers this project. Send a normal terminal Codex task here to enroll it automatically.",
+    "tree_cold": "enrolled through a Git tree, no local Codex prompt records yet. Send a normal task here.",
+    "tree_recorded": "enrolled through a Git tree, local Codex prompt records present. Continue working here.",
+    "tree_parent": "Git tree approved. Start terminal Codex in an eligible repository under this directory.",
+    "tree_possible": "outside coverage. Preview coverage for Git projects here with mnemostack-project --tree.",
+    "workspace": "workspace root only. Enter an enrolled project before starting terminal Codex.",
+    "needs": "needs enrollment. Preview mnemostack-project from the project root before using --apply.",
+    "auto": "not enrolled yet. A first eligible interactive Codex prompt here can enroll this project.",
+    "disabled": "project disabled. Preview mnemostack-project --restore from the project root.",
+    "cold": "enrolled, no local Codex prompt records yet. Start terminal Codex here and send a normal task.",
+    "recorded": "enrolled, local Codex prompt records present. Continue working here.",
+    "unknown": "unverified. Check mnemostack-project at the project root before relying on learning.",
+}
+
+
+def coverage(setup: list, state: Path, project: str) -> str:
+    expected = os.environ.get("MNEMOSTACK_EXPECTED_ROUTER_STATE")
+    if expected and str(state) != expected:
+        return "unknown"
+    done = _invoke([setup[0], "-IB", "-c", _COVERAGE, str(Path(setup[2]).parent), str(state), project])
+    code = done.stdout.strip() if done.returncode == 0 else "unknown"
+    if code in ("outside", "workspace"):
+        try:
+            plan = tree_request(setup, state, project, True, False)
+        except Refused:
+            return code
+        if plan["already_enabled"]:
+            return "tree_parent"
+        if code == "outside":
+            return "tree_possible"
+    return code
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(prog="mnemostack-project", allow_abbrev=False,
+                                     description="Manage enrollment or layout consent for the current Codex project.")
+    parser.add_argument("--apply", action="store_true", help="make the change (default: read-only preview)")
+    parser.add_argument("--tree", action="store_true",
+                        help="cover this checkout or eligible repositories below this parent, or revoke with --tree --disable")
+    choice = parser.add_mutually_exclusive_group()
+    choice.add_argument("--coverage", action="store_true", help="read-only current directory coverage")
+    choice.add_argument("--disable", action="store_true", help="stop this project; its history is kept")
+    choice.add_argument("--restore", action="store_true", help="restore a project stopped with --disable")
+    choice.add_argument("--layout-on", action="store_true", help="allow local layout checks for assisted repairs")
+    choice.add_argument("--layout-off", action="store_true", help="stop future local layout checks")
+    parser.add_argument("--codex-home", default=os.environ.get("CODEX_HOME") or str(Path.home() / ".codex"),
+                        help="absolute profile path with the router (default: $CODEX_HOME or ~/.codex)")
+    args = parser.parse_args()
+    if args.tree and (args.layout_on or args.layout_off or args.coverage or args.restore):
+        parser.error("--tree accepts --disable and --apply only")
+    if args.coverage and args.apply:
+        parser.error("--coverage is read-only")
+    asked, action, finished = (("disable", "disable-project", "disabled. History and shared practices are kept")
+                               if args.disable else ("restore", "enable-project", "restored") if args.restore
+                               else ("enroll", "enroll", "enrolled"))
+    try:
+        project = os.getcwd()
+        setup, state, workspace = locate(_canonical(args.codex_home, "--codex-home"))
+        if args.coverage:
+            result_code = coverage(setup, state, project)
+            print("Current directory (terminal Codex): " + _MESSAGES.get(result_code, _MESSAGES["unknown"]))
+            return 0
+        if args.tree:
+            return tree(setup, state, project, not args.disable, args.apply)
+        if args.layout_on or args.layout_off:
+            return layout(setup, state, project, "layout-on" if args.layout_on else "layout-off", args.apply)
+        result, error = run(setup, action, state, project)
+        if result is None:
+            return explain(asked, error, setup, state, project, workspace)
+        show(result, state, workspace)
+        if asked == "enroll" and result["already_enrolled"]:
+            show_layout(setup, state, project)
+            print("Status: already enrolled. Nothing to do. To stop it, use --disable.")
+        elif args.apply:
+            result, error = run(setup, action, state, project, apply=True)
+            _need(result is not None, error)
+            print(f"Status: {finished}.")
+        else:
+            print(f"Preview only. Nothing was changed. Add --apply to {asked} this project only.")
+        return 0
+    except (Refused, OSError, ValueError, KeyError, IndexError, TypeError, AttributeError,
+            subprocess.TimeoutExpired) as exc:
+        if args.coverage:
+            print("Current directory (terminal Codex): " + _MESSAGES["unknown"])
+            return 0
+        print(f"refused: {exc}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

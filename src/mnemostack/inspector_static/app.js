@@ -117,7 +117,8 @@ function lockConsole(){KEY="";
   // is cleared, so after the next unlock each tab loads afresh when shown
   clearTenantViews();$("#re-estout").textContent="";$("#re-cmpout").textContent="";
   clearTimeout(JOBS_TIMER);$("#j-err").textContent="";   // no job poll without a key
-  for(const t of ["overview","browse","search","memory","map","keys","quotas","jobs","audit"])$("#tab-"+t).hidden=true;
+  for(const id of ["#l-rows","#l-cards","#l-note","#l-status"])$(id).textContent="";if($("#lr-dialog").open)$("#lr-dialog").close("lock");
+  for(const t of ["overview","browse","search","memory","map","keys","quotas","jobs","audit","learning"])$("#tab-"+t).hidden=true;
   $$("nav.tabs button").forEach(b=>{b.hidden=b.dataset.tab!=="browse";});
   $("#g-tenant-box").hidden=true;$("#g-banner").hidden=true;
   $("#keybar").hidden=false;$("#mode").textContent="auth required";$("#key").value="";
@@ -138,9 +139,10 @@ function renderKeyHints(name){const box=$("#keys-help");if(!box)return;const hin
 function showTab(name){
   renderKeyHints(name);
   $$("nav.tabs button").forEach(x=>x.classList.toggle("active",x.dataset.tab===name));
-  for(const t of ["overview","browse","search","memory","map","keys","quotas","jobs","audit"])$("#tab-"+t).hidden=(t!==name);
+  for(const t of ["overview","browse","search","memory","map","keys","quotas","jobs","audit","learning"])$("#tab-"+t).hidden=(t!==name);
   if(name==="overview")loadConsoleOverview();
   if(name==="jobs"){loadJobs();loadAliases();}
+  if(name==="learning")loadLearning().catch(e=>{$("#l-status").textContent=e.message;});
   if(name==="map"&&typeof fit==="function"&&MAP.data)requestAnimationFrame(fit);
   if(name!=="overview")refreshForTenant(name);
 }
@@ -323,6 +325,100 @@ async function loadAudit(){
     `<td class="muted details" title="${esc(JSON.stringify(e.details||{}))}">${esc(JSON.stringify(e.details||{}))}</td></tr>`).join("");
 }
 $("#a-refresh").addEventListener("click",()=>loadAudit().catch(e=>{$("#a-status").textContent=e.message;}));
+
+// ---- learning (opt-in on the server; the routes exist only under --auth with a fixed project) ----
+// Text only: every value from the store goes through textContent, never innerHTML.
+let LEARN_ROW=null;
+function lCard(box,value,label,note){const c=el("div","card");c.append(el("b","",value),el("span","",label));
+  if(note)c.append(el("small","",note));box.appendChild(c);}
+function lUsage(u){
+  if(!u)return "Judge usage could not be read. ";
+  const bad=Object.entries(u.journals||{}).filter(([,v])=>v.status!=="ok"&&v.status!=="absent").map(([k,v])=>k+" journal "+v.status.replace(/_/g," "));
+  const skipped=Object.values(u.journals||{}).reduce((n,v)=>n+(v.malformed_lines||0)+(v.incomplete_rows||0),0);
+  if(!u.recorded)return "No Learning judge usage is recorded for this project. ";
+  const part=(b,label)=>label+": "+fmtN(b.calls)+" calls, "+fmtN(b.failures)+" failed, "+fmtN(b.input_tokens)+" input and "+fmtN(b.output_tokens)+" output tokens, "+fmtN(Math.round(b.elapsed_ms/1000))+" s";
+  let t="Learning judge usage for this project (actual calls, not per practice, no prices, no Codex tokens). "+part(u.interactive,"Interactive choice")+". "+part(u.background,"Background")+". ";
+  if(u.unclassified&&u.unclassified.stages)t+=part(u.unclassified,"Unclassified")+". ";
+  if(bad.length)t+="Not counted: "+bad.join(", ")+". ";
+  if(skipped)t+=fmtN(skipped)+" malformed or incomplete rows were not counted. ";
+  return t;}
+function lArm(cards,name,a){
+  if(!a){lCard(cards,"n/a",name+" repeats per 100 relevant tasks","not reported by the engine");return;}
+  const n="relevant "+fmtN(a.relevant_tasks)+", checked "+fmtN(a.checked_tasks)+", unobserved "+fmtN(a.unobserved_tasks)
+    +" ("+fmtN(a.unobserved_followed)+" follow-up not classified, "+fmtN(a.unobserved_terminal)+" no follow-up), repeated "+fmtN(a.repeated_correction_tasks)
+    +(a.complete?"":"; full rate unavailable until every follow-up is checked")
+    +(a.rate_per_100_checked==null?"; no checked tasks":"; measured subset: "+a.rate_per_100_checked+" per 100 of "+fmtN(a.checked_tasks)+" checked");
+  lCard(cards,a.rate_per_100==null?"n/a":String(a.rate_per_100),name+" repeats per 100 relevant tasks",n);}
+const L_UNKNOWN={task_scope:"unclear whether the task was in scope",condition_unproven:"a condition was not shown by the trace",
+  first_action_unclear:"unclear which step came first",unspecified:"no reason given by the observer",missing:"no first-step answer",
+  invalid:"invalid answer",inconsistent:"inconsistent answer",missing_evidence:"no supporting trace excerpt",
+  ambiguous_evidence:"ambiguous trace excerpt",incomplete:"incomplete trace",unconfirmed:"miss not confirmed",
+  unrecorded:"older record without a reason"};
+// Shown only when some first step is unknown or unobserved; unknown (observed, not judged) and no observation stay apart.
+function lStepUnknown(f){
+  const part=(g,label)=>{if(!g||!(g.unknown||g.no_observation))return "";const out=[];
+    if(g.unknown){let r;if(!g.reasons)r="reasons not reported by this engine build";
+      else{const xs=Object.entries(g.reasons).filter(([,v])=>v).map(([k,v])=>fmtN(v)+" "+(L_UNKNOWN[k]||"other"));
+        if(g.other)xs.push(fmtN(g.other)+" other");r=xs.join(", ");}
+      out.push(fmtN(g.unknown)+" observed but unknown"+(r?" ("+r+")":""));}
+    if(g.no_observation)out.push(fmtN(g.no_observation)+" with no observation yet");
+    return label+": "+out.join("; ")+". ";};
+  const t=part((f||{}).confirmed,"Confirmed practices")+part((f||{}).conditional,"Conditional offers");
+  return t?" First steps not judged. "+t:"";}
+function lCounts(o){return Object.entries(o||{}).filter(([,v])=>v).map(([k,v])=>k.replace(/_/g," ")+" "+v).join(", ")||"none";}
+async function loadLearning(){
+  const key=KEY,d=await j("/api/learning");if(KEY!==key)return;
+  const s=d.summary||{},cards=$("#l-cards");cards.textContent="";
+  lCard(cards,fmtN(s.delivered_tasks),"tasks with delivered guidance","selected and issued by the engine; not proof the client received or followed it");
+  lCard(cards,fmtN(s.independent_tasks),"independent delivered tasks");
+  lCard(cards,fmtN((s.first_actions||{}).followed),"first actions followed",lCounts(s.first_actions));
+  lCard(cards,fmtN((s.first_steps||{}).matched),"first steps matched",lCounts(s.first_steps));
+  lCard(cards,fmtN(s.repeated_correction_tasks),"tasks with a repeated correction after delivery");
+  lCard(cards,fmtN(s.selection_miss_tasks),"selection misses",fmtN(s.selection_miss_events)+" events; practice applied but was not selected; not delivery repeats; denominator unknown");
+  const arms=s.arms||{};lArm(cards,"treatment",arms.treatment);lArm(cards,"control",arms.control);
+  lCard(cards,fmtN(s.conditional_offers),"conditional offers",fmtN(s.conditional_regressions)+" with regression");
+  const bw=s.budget_withheld,bt=bw&&bw.treatment,bc=bw&&bw.control;
+  if(bt&&bc&&(bt.tasks||bt.practices||bc.tasks||bc.practices))
+    lCard(cards,fmtN(bt.practices+bc.practices),"practices withheld by the delivery budget","treatment: "+fmtN(bt.tasks)+" tasks, "
+      +fmtN(bt.practices)+" practices; control: "+fmtN(bc.tasks)+" tasks, "+fmtN(bc.practices)
+      +" practices; judged applicable but not issued, so not delivered, observed or missed");
+  $("#l-note").textContent=lUsage(d.usage)+"Usage and cost per practice are not recorded by the engine. "
+    +"Delivery counts guidance the engine selected and issued; it does not show that the client received it or the agent obeyed it. First actions are judged from what the agent did next."
+    +lStepUnknown(s.first_step_unknown)
+    +(d.revoke_available?"":" Revocation is not available in this engine build.");
+  const rows=$("#l-rows");rows.textContent="";
+  for(const p of d.practices||[]){const tr=el("tr");
+    const rule=el("td","txt");rule.title=p.rule;rule.append(el("span","t1",p.rule),el("span","t2 mono",p.id));tr.appendChild(rule);
+    tr.append(el("td","",p.source),el("td","",p.scope),el("td","mono",p.version+(p.versions>1?" of "+p.versions:"")));
+    const st=el("td");st.appendChild(el("span","pill"+(p.status==="active"?"":" retracted"),p.status));tr.appendChild(st);
+    tr.append(el("td","mono",p.followed),el("td","mono",p.violated),el("td","mono",p.regressions));
+    const act=el("td");if(p.revocable&&d.revoke_available)act.appendChild(btn("revoke",()=>openLearnRevoke(p)));tr.appendChild(act);
+    if(p.followed+p.violated===0){const n=el("small","muted"," no followed or violated verdict");
+      n.title="Unknown and not-applicable verdicts are not counted per practice, so this does not mean never observed or never delivered.";st.appendChild(n);}
+    rows.appendChild(tr);}
+  if(!rows.children.length){const tr=el("tr"),td=el("td","muted","no learned practices");td.colSpan=9;tr.appendChild(td);rows.appendChild(tr);}
+  $("#l-status").textContent=(d.practices||[]).length+" practice(s)";
+}
+function openLearnRevoke(p){
+  LEARN_ROW=p;$("#lr-id").textContent=p.id;$("#lr-rule").textContent=p.rule;
+  const rec=$("#lr-rec");rec.textContent="";
+  for(const [k,v] of [["scope",p.scope],["source",p.source],["version",String(p.version)],["status",p.status]])rec.append(el("dt","",k),el("dd","",v));
+  const imp=$("#lr-impact");imp.textContent="";imp.appendChild(el("li","",p.impact));
+  imp.appendChild(el("li","","Only this practice is withdrawn. Nothing else in the store is changed."));
+  $("#lr-typed").value="";$("#lr-confirm").disabled=true;$("#lr-dialog").showModal();$("#lr-typed").focus();
+}
+$("#lr-typed").addEventListener("input",()=>{$("#lr-confirm").disabled=!LEARN_ROW||$("#lr-typed").value.trim()!==LEARN_ROW.id;});
+$("#lr-cancel").addEventListener("click",()=>$("#lr-dialog").close("cancel"));
+$("#lr-dialog").addEventListener("close",()=>{LEARN_ROW=null;});
+$("#lr-form").addEventListener("submit",async e=>{
+  e.preventDefault();const p=LEARN_ROW;if(!p||$("#lr-confirm").disabled)return;
+  const typed=$("#lr-typed").value.trim();$("#lr-confirm").disabled=true;$("#lr-dialog").close("confirm");
+  try{await j("/api/learning/revoke",{method:"POST",body:JSON.stringify({practice_id:p.id,version:p.version,scope:p.scope,confirm:typed})});
+    await loadLearning();$("#l-status").textContent="revoked "+p.id+" version "+p.version;}
+  // reload first, then say why: the reload rewrites the status line
+  catch(err){await loadLearning().catch(()=>{});$("#l-status").textContent="not revoked: "+err.message;}
+});
+$("#l-refresh").addEventListener("click",()=>loadLearning().catch(e=>{$("#l-status").textContent=e.message;}));
 
 // ---- overview ----
 const fmtN=n=>Number(n||0).toLocaleString("en-US");
@@ -929,6 +1025,9 @@ async function probeManage(){
   try{await loadAudit();}
   catch(e){$("#a-status").textContent="audit log unreadable: "+e.message;$("#a-rows").innerHTML="";}
   if(live())$('nav.tabs button[data-tab="audit"]').hidden=false;
+  // Learning: shown only when the server opted in (404 otherwise, the route does not exist)
+  try{await j("/api/learning");if(live())$('nav.tabs button[data-tab="learning"]').hidden=false;}
+  catch(e){/* not configured on this server */}
 }
 async function boot(){
   try{await loadBrowse();$("#keybar").hidden=true;

@@ -77,7 +77,8 @@ def _enable_wal(db: sqlite3.Connection) -> None:
                 return
             raise sqlite3.OperationalError("could not enable WAL for hourly stats")
         except sqlite3.OperationalError as exc:
-            if getattr(exc, "sqlite_errorcode", None) != sqlite3.SQLITE_BUSY:
+            code = getattr(exc, "sqlite_errorcode", None)
+            if code is None or code != sqlite3.SQLITE_BUSY:
                 # Python 3.10 does not expose SQLite's error code.
                 if str(exc) != "database is locked":
                     raise

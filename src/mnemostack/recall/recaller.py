@@ -1117,7 +1117,7 @@ class Recaller:
 
                     return query_vector(self.embedding, query, recall_scope, embed_query_via)
 
-                query_vec = embed() if deadline is None else deadline.run(
+                query_vec: list[float] = embed() if deadline is None else deadline.run(
                     embed, [], on_timeout=lambda: cast(RecallTrace, trace).mark("recall:deadline")
                 )
             if query_vec:
