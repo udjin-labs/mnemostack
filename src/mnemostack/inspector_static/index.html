@@ -25,6 +25,7 @@
    <button data-tab="overview" hidden>Overview</button>
    <button data-tab="jobs" hidden>Maintenance</button>
    <button data-tab="audit" hidden>Audit</button>
+   <button data-tab="learning" hidden>Learning</button>
   </div>
   <div class="nav-group"><div class="nav-label">Access</div>
    <button data-tab="keys" hidden>Keys</button>
@@ -402,6 +403,47 @@
  </div>
  <p class="scroll-hint">Scroll sideways for more columns.</p>
 </section>
+
+<section id="tab-learning" hidden>
+ <p class="scope-note muted small">One learning project, fixed in the server configuration. The Tenant menu does not filter this page.</p>
+ <div class="bar">
+  <button id="l-refresh">Refresh</button>
+  <span class="muted" id="l-status"></span>
+ </div>
+ <div class="cards" id="l-cards"></div>
+ <p class="muted small" id="l-note"></p>
+ <div class="table-wrap">
+ <table><thead><tr><th>rule</th><th>source</th><th>scope</th><th>version</th><th>status</th><th>followed</th><th>violated</th><th>regressions</th><th></th></tr></thead>
+ <tbody id="l-rows"></tbody></table>
+ </div>
+ <p class="scroll-hint">Scroll sideways for more columns.</p>
+</section>
+
+<dialog id="lr-dialog" class="dlg" aria-labelledby="lr-title">
+ <form id="lr-form" method="dialog">
+  <div class="dlg-head">
+   <h2 id="lr-title">Revoke practice</h2>
+   <div class="mono small muted" id="lr-id"></div>
+  </div>
+  <div class="dlg-body">
+   <div class="dlg-rec">
+    <p class="excerpt" id="lr-rule"></p>
+    <dl class="meta" id="lr-rec"></dl>
+   </div>
+   <div class="lbl">Scope</div>
+   <ul class="impact" id="lr-impact"></ul>
+   <div class="dlg-warn" id="lr-warn">The server checks the version and scope again before it revokes. If the practice changed since this page loaded, nothing is changed.</div>
+   <label class="dlg-field">Type the practice id to confirm
+    <input type="text" id="lr-typed" class="mono" autocomplete="off" spellcheck="false">
+   </label>
+  </div>
+  <div class="dlg-foot">
+   <span class="muted small"><kbd>esc</kbd> cancel</span>
+   <button type="button" id="lr-cancel">Cancel</button>
+   <button type="submit" id="lr-confirm" class="danger-solid" disabled>Revoke</button>
+  </div>
+ </form>
+</dialog>
 
 <section id="tab-audit" hidden>
  <p class="scope-note muted small">All tenants. The Tenant menu does not filter this page.</p>

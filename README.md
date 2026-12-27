@@ -70,6 +70,8 @@ Use mnemostack when retaining context also requires retrieving, updating, or ope
 
 SDK composition is explicit: `Recaller.recall()` does not automatically build the serving surfaces' full ranking pipeline. CLI search/answer, HTTP, and MCP use the shared `recall_flow()` chain with their configured components. See [defaults and composition](https://github.com/udjin-labs/mnemostack/blob/main/docs/memory-model.md#choose-the-interface-and-components).
 
+[MnemoStack Learning](docs/learning.md) optionally learns practices from interactive Codex CLI, Claude Code and Antigravity CLI sessions in approved projects on Linux and WSL. This feature is experimental and disabled by default.
+
 ## Architecture
 
 ### Mental model
